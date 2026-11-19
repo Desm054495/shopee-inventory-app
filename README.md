@@ -1,19 +1,26 @@
-# 蝦皮商品手機盤點 App
+# 蝦皮商品盤點 App（首版）
 
-iPhone／Android 內部試用版。功能包含員工 Google 登入、手機條碼掃描、商品查詢與修正、離線本機草稿、Excel／CSV 匯入與差異預覽、Google 試算表讀寫。
+iPhone／Android 內部試用版，首版範圍已收斂為：先下載商品總表，再提供掃碼查詢與商品搜尋／詳情／本機修改。
 
-## 目前狀態
+## 首版功能
 
-- Android／iOS Flutter 專案已建立。
-- 本機樣本商品可離線查詢與編輯。
-- 手機相機條碼掃描頁已接上。
-- Excel `.xlsx` 與 CSV 可匯入；先做差異預覽，預設只加新商品，不覆蓋既有商品。
-- Google 登入與 Sheets API 程式已接；正式使用仍需建立 Google Cloud 專案、啟用 Google Sheets API、註冊 Android/iOS OAuth 用戶端、把測試員加入 OAuth 測試名單，並設定商品主檔試算表 ID／共用權限。
-- Google OAuth client ID 以編譯參數傳入，不提交密鑰：`--dart-define=GOOGLE_WEB_CLIENT_ID=... --dart-define=GOOGLE_SERVER_CLIENT_ID=...`。Android 另需把 OAuth Client 設定對應 package name 與 SHA-1；iOS 需將 URL scheme 配到 Google OAuth client。App 內已支援選擇既有試算表 ID；建立時會先讀取商品主檔，依商品編號合併，保留雲端欄位與多餘列。
-- 目前資料以本機為主；登入及同步要先完成 OAuth 設定，才能做真實帳號端到端測試。
-- 尚未連接多人共用後端；試算表直接同步採用使用者明確指定的試算表，App 不會自行建立或覆蓋表格。
+- 員工以自己的 Google 帳號登入，讀取有權限的 Google 試算表「商品主檔」；若找不到該頁籤，讀第一個工作表。
+- 初次使用先貼上商品主檔試算表網址或 ID，下載完整商品資料並保存於手機。
+- 已下載商品可離線查詢；支援相機掃碼、手動輸入條碼或商品編號。
+- 商品頁可搜尋品名、編號、型號、關鍵詞、廠牌、庫位與條碼；可查看詳情與修改商品資料、綁定條碼。
+- 本機修改目前只保存在該支手機，不會回寫 Google 試算表；重新下載會取代本機商品總表，因此 App 會先要求確認。
+- 若商品主檔目前只在 CubeLV：先由 CubeLV「蝦皮商品盤點台」上傳商品主檔到 Google 試算表，再由 App 下載。手機 App 首版不直接讀取 CubeLV 內部資料。
 
-## 開發
+## 尚未完成
+
+- Google 登入與下載必須先設定 Google Cloud 專案、啟用 Google Sheets API、註冊 Android／iOS OAuth 用戶端，並把測試員加入 OAuth 測試名單。
+- OAuth Client ID 透過編譯參數傳入，不提交到程式碼：
+  `--dart-define=GOOGLE_WEB_CLIENT_ID=... --dart-define=GOOGLE_SERVER_CLIENT_ID=...`
+- Android OAuth 用戶端須設定此 App 的 package name 與簽署 SHA-1；iOS 須設定 Google OAuth URL scheme。
+- 員工 Google 帳號需有商品主檔試算表檢視權限。
+- 首版未提供雲端回寫、Excel／CSV 匯入比對與盤點單流程。
+
+## 開發與建置
 
 ```bash
 flutter pub get
@@ -22,5 +29,4 @@ flutter test
 flutter build apk --debug
 ```
 
-測試包不公開上架。Android 可用私下 APK 安裝測試；iOS 內部安裝還需要 Apple Developer／TestFlight 或簽署設定。
-
+Debug APK 位於 `build/app/outputs/flutter-apk/app-debug.apk`，可供 Android 內部安裝測試；未公開上架。iOS 內部安裝需 Apple Developer／TestFlight 或簽署設定。

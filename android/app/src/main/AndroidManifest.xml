@@ -2,7 +2,7 @@
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-permission android:name="android.permission.INTERNET" />
     <application
-        android:label="shopee_inventory_app"
+        android:label="蝦皮商品盤點"
         android:name="${applicationName}"
         android:icon="@mipmap/ic_launcher">
         <activity
