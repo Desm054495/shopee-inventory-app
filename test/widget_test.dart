@@ -15,6 +15,7 @@ void main() {
     expect(find.textContaining('蝦皮商品盤點台'), findsOneWidget);
     expect(find.text('掃碼'), findsNothing);
     expect(find.text('商品'), findsNothing);
+    expect(find.textContaining('商品總表'), findsWidgets);
   });
 
   test('可依商品編號或已綁定條碼查找商品', () {

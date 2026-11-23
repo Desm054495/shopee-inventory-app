@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'package:shopee_inventory_app/sheet_sync.dart';
 import 'package:flutter/material.dart';
 import 'package:google_sign_in/google_sign_in.dart';
 import 'package:googleapis/sheets/v4.dart' as sheets;
@@ -102,6 +103,24 @@ class StockItem {
         note: _cell(row, 14),
       );
 
+  List<Object?> toSheetRow() => [
+        code,
+        name,
+        model,
+        keywords,
+        brandName,
+        location,
+        systemQty,
+        cost,
+        price,
+        minPrice,
+        shopeeListed ? '是' : '否',
+        rutenListed ? '是' : '否',
+        status,
+        barcodes.join('|'),
+        note,
+      ];
+
   Map<String, dynamic> toJson() => {
         'code': code,
         'name': name,
@@ -132,6 +151,13 @@ StockItem? findProduct(List<StockItem> items, String input) {
   return null;
 }
 
+class SheetRecord {
+  const SheetRecord(this.rowNumber, this.values);
+
+  final int rowNumber;
+  final List<Object?> values;
+}
+
 class InventoryHome extends StatefulWidget {
   const InventoryHome({super.key});
 
@@ -148,6 +174,7 @@ class _InventoryHomeState extends State<InventoryHome> {
   String query = '';
   String notice = '請先下載商品總表，下載完成後即可使用掃碼與商品功能。';
   String? signedEmail;
+  String? syncNotice;
   String sourceName = '尚未下載';
   int? loadedAt;
   bool busy = false;
@@ -219,62 +246,294 @@ class _InventoryHomeState extends State<InventoryHome> {
     return match?.group(1) ?? value;
   }
 
-  Future<void> _downloadMaster() async {
+  Future<List<SheetRecord>> _readSheetRows(sheets.SheetsApi api, String id, String title, {bool allowEmpty = false}) async {
+    final result = await api.spreadsheets.values.get(id, '${quoteSheetTitle(title)}!A:O');
+    final source = result.values ?? <List<Object?>>[];
+    if (source.isEmpty) {
+      if (allowEmpty) return <SheetRecord>[];
+      throw StateError('雲端試算表沒有資料。');
+    }
+    validateStockHeader(source.first);
+    final rows = <SheetRecord>[];
+    final codes = <String>{};
+    for (var sourceIndex = 1; sourceIndex < source.length; sourceIndex++) {
+      final row = List<Object?>.from(source[sourceIndex]);
+      while (row.length < stockMasterHeaders.length) row.add('');
+      final values = row.take(stockMasterHeaders.length).toList();
+      final code = '${values[0] ?? ''}'.trim();
+      if (code.isEmpty) {
+        if (values.any((value) => '${value ?? ''}'.trim().isNotEmpty)) {
+          throw StateError('試算表第 ${sourceIndex + 1} 列有商品資料但商品編號空白，請先修正再同步。');
+        }
+        continue;
+      }
+      if (!codes.add(code)) throw StateError('雲端商品編號「$code」重複，為避免查錯商品已停止下載。');
+      values[0] = code;
+      rows.add(SheetRecord(sourceIndex + 1, values));
+    }
+    if (rows.isEmpty) throw StateError('試算表沒有可用商品資料列。');
+    return rows;
+  }
+
+  String _rowSignature(List<Object?> row) => normalizeSheetRow(row).take(stockMasterHeaders.length).toList().toString();
+
+  bool _sameItem(StockItem left, StockItem right) => _rowSignature(left.toSheetRow()) == _rowSignature(right.toSheetRow());
+
+  Map<String, StockItem> _uniqueItems(Iterable<StockItem> source, String label) {
+    final itemsByCode = <String, StockItem>{};
+    for (final item in source) {
+      final code = item.code.trim();
+      if (code.isEmpty) continue;
+      if (itemsByCode.containsKey(code)) throw StateError('$label商品編號「$code」重複，無法安全同步。');
+      itemsByCode[code] = item;
+    }
+    return itemsByCode;
+  }
+
+  Future<void> _syncLocalChangesToCloud({bool showStatus = true}) async {
+    if (_googleUser == null) throw StateError('請先使用 Google 帳號登入。');
+    final prefs = await SharedPreferences.getInstance();
+    final id = _spreadsheetId(prefs.getString('spreadsheet_id') ?? _sheetIdController.text);
+    if (id.isEmpty) throw StateError('請先設定 Google 商品主檔網址或 ID。');
+    final baselineByCode = _uniqueItems(_readItems(prefs.getString('stock_baseline')), '本機雲端基準的');
+    if (baselineByCode.isEmpty) throw StateError('沒有雲端基準資料，請先下載商品主檔。');
+    final localByCode = _uniqueItems(items, '手機');
+    final localDeleted = baselineByCode.keys.where((code) => !localByCode.containsKey(code)).toList();
+    if (localDeleted.isNotEmpty) {
+      throw StateError('手機有 ${localDeleted.length} 筆既有商品被移除；目前不支援刪除同步，未變更雲端。');
+    }
+    final pending = items.where((item) {
+      final baseline = baselineByCode[item.code];
+      return baseline == null || !_sameItem(item, baseline);
+    }).toList();
+    if (pending.isEmpty) {
+      if (showStatus && mounted) setState(() => syncNotice = '沒有待同步的手機修改。');
+      return;
+    }
+
+    final api = await _sheetsApi();
+    final metadata = await api.spreadsheets.get(id);
+    final titles = metadata.sheets?.map((sheet) => sheet.properties?.title).whereType<String>().toList() ?? <String>[];
+    if (titles.isEmpty) throw StateError('試算表內沒有工作表。');
+    final title = titles.contains('商品主檔') ? '商品主檔' : titles.first;
+    final cloudRecords = await _readSheetRows(api, id, title, allowEmpty: true);
+    final cloudByCode = <String, SheetRecord>{
+      for (final record in cloudRecords) '${record.values[0]}': record,
+    };
+    final writes = <({int rowNumber, String code, List<Object?> values})>[];
+    final conflicts = <String>[];
+    for (final local in pending) {
+      final baseline = baselineByCode[local.code];
+      final cloudRecord = cloudByCode[local.code];
+      if (baseline == null) {
+        throw StateError('「${local.code}」是手機新增商品；目前不支援新增同步，未變更雲端。');
+      }
+      if (cloudRecord == null) {
+        throw StateError('「${local.code}」已從雲端移除但手機仍有修改，屬於刪除衝突；手機資料保留，未變更雲端。');
+      }
+      final merged = mergeStockRows(baseline.toSheetRow(), local.toSheetRow(), cloudRecord.values);
+      if (merged.hasConflict) {
+        conflicts.add('${local.code}（${merged.conflictColumns.map((column) => stockMasterHeaders[column]).join('、')}）');
+      } else if (!sameSheetRow(merged.values, cloudRecord.values)) {
+        writes.add((rowNumber: cloudRecord.rowNumber, code: local.code, values: merged.values));
+      }
+    }
+    if (conflicts.isNotEmpty) {
+      throw StateError('手機與雲端同欄位皆有不同修改（${conflicts.take(5).join('、')}）；請先人工處理，未回寫任何列。');
+    }
+
+    // Confirm each row still contains the expected product code immediately before writing.
+    final prewriteRecords = await _readSheetRows(api, id, title);
+    final prewriteByCode = <String, SheetRecord>{
+      for (final record in prewriteRecords) '${record.values[0]}': record,
+    };
+    for (final write in writes) {
+      final current = prewriteByCode[write.code];
+      final original = cloudByCode[write.code];
+      if (current == null || current.rowNumber != write.rowNumber || original == null || !sameSheetRow(current.values, original.values)) {
+        throw StateError('「${write.code}」所在列或內容在同步期間有變動，已停止回寫；請重新同步。');
+      }
+    }
+    for (final write in writes) {
+      await api.spreadsheets.values.update(
+        sheets.ValueRange(values: [write.values]), id, stockRowRange(title, write.rowNumber), valueInputOption: 'RAW',
+      );
+    }
+
+    // Re-read and verify every written row before accepting a new baseline.
+    final verifiedRecords = await _readSheetRows(api, id, title);
+    final verifiedByCode = <String, SheetRecord>{
+      for (final record in verifiedRecords) '${record.values[0]}': record,
+    };
+    for (final write in writes) {
+      final actual = verifiedByCode[write.code];
+      if (actual == null || !sameSheetRow(write.values, actual.values)) {
+        throw StateError('「${write.code}」回讀值與預期不一致；同步未核對完成，保留原同步基準。');
+      }
+    }
+    final mergedByCode = <String, StockItem>{};
+    final verifiedBaseline = <String, StockItem>{};
+    for (final local in items) {
+      final cloudRecord = verifiedByCode[local.code];
+      if (cloudRecord == null) {
+        throw StateError('「${local.code}」回讀時雲端已無此商品；同步未核對完成，保留原同步基準。');
+      }
+      final verifiedCloud = StockItem.fromSheet(cloudRecord.values);
+      verifiedBaseline[local.code] = verifiedCloud;
+      final oldBaseline = baselineByCode[local.code];
+      mergedByCode[local.code] = oldBaseline == null
+          ? local
+          : StockItem.fromSheet(mergeStockRows(oldBaseline.toSheetRow(), local.toSheetRow(), cloudRecord.values).values);
+    }
+    for (final record in verifiedRecords) {
+      final cloud = StockItem.fromSheet(record.values);
+      if (!mergedByCode.containsKey(cloud.code)) {
+        mergedByCode[cloud.code] = cloud;
+        verifiedBaseline[cloud.code] = cloud;
+      }
+    }
+    final mergedItems = mergedByCode.values.toList();
+    await prefs.setString('stock_items', jsonEncode(mergedItems.map((item) => item.toJson()).toList()));
+    await prefs.setString('stock_baseline', jsonEncode(verifiedBaseline.values.map((item) => item.toJson()).toList()));
+    await prefs.setString('spreadsheet_id', id);
+    await prefs.setString('master_source', 'Google 試算表');
+    final now = DateTime.now().millisecondsSinceEpoch;
+    await prefs.setInt('master_loaded_at', now);
+    if (!mounted) return;
+    setState(() {
+      items = mergedItems;
+      loadedAt = now;
+      sourceName = 'Google 試算表';
+      if (showStatus) syncNotice = '回寫 ${writes.length} 列，並讀回雲端核對完成。';
+    });
+  }
+
+  Future<void> _syncNow() async {
+    setState(() { busy = true; syncNotice = null; notice = '正在回寫手機修改並讀回確認…'; });
+    try {
+      await _syncLocalChangesToCloud();
+      if (mounted) setState(() => notice = '手機修改已同步並讀回核對。');
+    } catch (error) {
+      if (mounted) setState(() => notice = '雲端同步未完成，手機修改仍保留：$error');
+    } finally {
+      if (mounted) setState(() => busy = false);
+    }
+  }
+
+  List<StockItem> _readItems(String? raw) => raw == null
+      ? <StockItem>[]
+      : (jsonDecode(raw) as List).map((row) => StockItem.fromMap(Map<String, dynamic>.from(row))).where((item) => item.code.isNotEmpty).toList();
+
+  Future<bool> _downloadMaster() async {
     final id = _spreadsheetId(_sheetIdController.text);
     if (id.isEmpty) {
       setState(() => notice = '請先貼上商品主檔試算表 ID 或網址。');
-      return;
+      return false;
     }
     if (_googleUser == null) {
       setState(() => notice = '請先使用員工 Google 帳號登入。');
-      return;
+      return false;
     }
     if (ready) {
       final confirmed = await showDialog<bool>(
         context: context,
         builder: (dialogContext) => AlertDialog(
-          title: const Text('重新下載商品總表'),
-          content: const Text('下載完成會取代手機上的商品資料。本機尚未同步的修改可能被覆蓋，確定要繼續嗎？'),
+          title: const Text('重新同步商品總表'),
+          content: const Text('會比對雲端與上次同步基準，保留手機修改；若同一欄位雲端與手機同時改成不同內容，會提醒核對，不會靜默覆蓋。確定繼續嗎？'),
           actions: [
             TextButton(onPressed: () => Navigator.pop(dialogContext, false), child: const Text('取消')),
-            FilledButton(onPressed: () => Navigator.pop(dialogContext, true), child: const Text('繼續下載')),
+            FilledButton(onPressed: () => Navigator.pop(dialogContext, true), child: const Text('繼續同步')),
           ],
         ),
       );
-      if (confirmed != true || !mounted) return;
+      if (confirmed != true || !mounted) return false;
     }
-    setState(() {
-      busy = true;
-      notice = '正在下載商品總表…';
-    });
+    setState(() { busy = true; syncNotice = null; notice = '正在讀取並合併雲端商品…'; });
     try {
       final api = await _sheetsApi();
       final metadata = await api.spreadsheets.get(id);
-      final sheetNames = metadata.sheets?.map((sheet) => sheet.properties?.title).whereType<String>().toList() ?? <String>[];
-      if (sheetNames.isEmpty) throw StateError('試算表內沒有工作表');
-      final title = sheetNames.contains('商品主檔') ? '商品主檔' : sheetNames.first;
-      final escapedTitle = title.replaceAll("'", "''");
-      final result = await api.spreadsheets.values.get(id, "'$escapedTitle'!A:O");
-      final rows = result.values ?? <List<Object?>>[];
-      final downloaded = rows.skip(1).map(StockItem.fromSheet).where((item) => item.code.isNotEmpty).toList();
-      if (downloaded.isEmpty) throw StateError('試算表沒有可用的商品資料列；請確認首列是欄位名稱，且商品編號位於第一欄。');
-
-      final now = DateTime.now().millisecondsSinceEpoch;
+      final titles = metadata.sheets?.map((sheet) => sheet.properties?.title).whereType<String>().toList() ?? <String>[];
+      if (titles.isEmpty) throw StateError('試算表內沒有工作表。');
+      final title = titles.contains('商品主檔') ? '商品主檔' : titles.first;
+      final cloudRecords = await _readSheetRows(api, id, title);
+      final cloudItems = cloudRecords.map((record) => StockItem.fromSheet(record.values)).toList();
       final prefs = await SharedPreferences.getInstance();
-      await prefs.setString('stock_items', jsonEncode(downloaded.map((item) => item.toJson()).toList()));
+      final baselineByCode = _uniqueItems(_readItems(prefs.getString('stock_baseline')), '本機雲端基準的');
+      final localByCode = _uniqueItems(items, '手機');
+      final mergedItems = <String, StockItem>{};
+      final conflicts = <String>[];
+      final cloudByCode = <String, List<Object?>>{
+        for (final record in cloudRecords) '${record.values[0]}': record.values,
+      };
+      final cloudCodes = cloudByCode.keys.toSet();
+      for (final local in items) {
+        final baseline = baselineByCode[local.code];
+        if (baseline == null && !cloudCodes.contains(local.code)) {
+          mergedItems[local.code] = local;
+        } else if (baseline != null && !cloudCodes.contains(local.code)) {
+          if (!_sameItem(local, baseline)) {
+            conflicts.add('${local.code}（雲端已刪除、手機仍有修改）');
+            mergedItems[local.code] = local;
+          }
+        }
+      }
+      for (final cloud in cloudItems) {
+        final local = localByCode[cloud.code];
+        final baseline = baselineByCode[cloud.code];
+        if (local == null) {
+          mergedItems[cloud.code] = cloud;
+          continue;
+        }
+        if (baseline == null) {
+          if (_sameItem(local, cloud)) {
+            mergedItems[cloud.code] = cloud;
+          } else {
+            mergedItems[cloud.code] = local;
+            conflicts.add('${cloud.code}（首次同步無基準，手機與雲端不同）');
+          }
+          continue;
+        }
+        if (_sameItem(local, baseline)) {
+          mergedItems[cloud.code] = cloud;
+          continue;
+        }
+        final merged = mergeStockRows(baseline.toSheetRow(), local.toSheetRow(), cloud.toSheetRow());
+        mergedItems[cloud.code] = StockItem.fromSheet(merged.values);
+        if (merged.hasConflict) conflicts.add('${cloud.code}（${merged.conflictColumns.map((column) => stockMasterHeaders[column]).join('、')}）');
+      }
+      final finalItems = mergedItems.values.toList();
+      final nextBaseline = <String, StockItem>{};
+      for (final cloud in cloudItems) {
+        final local = localByCode[cloud.code];
+        final baseline = baselineByCode[cloud.code];
+        final hasConflict = local != null && (baseline == null
+            ? !_sameItem(local, cloud)
+            : mergeStockRows(baseline.toSheetRow(), local.toSheetRow(), cloud.toSheetRow()).hasConflict);
+        if (hasConflict) {
+          if (baseline != null) nextBaseline[cloud.code] = baseline;
+        } else {
+          nextBaseline[cloud.code] = cloud;
+        }
+      }
+      final now = DateTime.now().millisecondsSinceEpoch;
+      await prefs.setString('stock_items', jsonEncode(finalItems.map((item) => item.toJson()).toList()));
+      await prefs.setString('stock_baseline', jsonEncode(nextBaseline.values.map((item) => item.toJson()).toList()));
       await prefs.setString('spreadsheet_id', id);
       await prefs.setString('master_source', 'Google 試算表');
       await prefs.setInt('master_loaded_at', now);
-      if (!mounted) return;
+      if (!mounted) return false;
       setState(() {
-        items = downloaded;
+        items = finalItems;
         sourceName = 'Google 試算表';
         loadedAt = now;
-        ready = true;
-        notice = '已下載並保存 ${downloaded.length.toLocaleString()} 筆商品；現在可離線使用掃碼與商品功能。';
+        ready = finalItems.isNotEmpty;
+        notice = '已同步雲端 ${cloudItems.length.toLocaleString()} 筆商品到手機。';
+        if (conflicts.isNotEmpty) syncNotice = '${conflicts.length} 筆資料有衝突，已保留手機資料與原同步基準，未覆寫雲端：${conflicts.take(5).join('、')}';
       });
+      return true;
     } catch (error) {
-      if (mounted) setState(() => notice = '下載失敗，手機原有資料未更動：$error');
+      if (mounted) setState(() => notice = '雲端下載／合併失敗，手機原有資料仍保留：$error');
+      return false;
     } finally {
       if (mounted) setState(() => busy = false);
     }
@@ -351,7 +610,101 @@ class _InventoryHomeState extends State<InventoryHome> {
     items[index] = updated;
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString('stock_items', jsonEncode(items.map((entry) => entry.toJson()).toList()));
-    if (mounted) setState(() => notice = '已將「${updated.name}」的修改保存在這支手機；尚未回寫雲端總表。');
+    if (!mounted) return;
+    setState(() => notice = '已先將「${updated.name}」安全保存在手機，正在嘗試回寫雲端並讀回確認…');
+    if (_googleUser == null) {
+      setState(() => notice = '「${updated.name}」修改已保存在手機。請登入 Google 帳號後按「同步雲端並核對」回寫。');
+      return;
+    }
+    try {
+      await _syncLocalChangesToCloud(showStatus: false);
+      if (mounted) setState(() => notice = '「${updated.name}」已回寫 Google 試算表並讀回核對。');
+    } catch (error) {
+      if (mounted) setState(() => notice = '「${updated.name}」修改已保存在手機，但雲端回寫未確認；可按「同步雲端並核對」重試。原因：$error');
+    }
+  }
+
+  Future<void> _uploadLocalMaster() async {
+    final id = _spreadsheetId(_sheetIdController.text);
+    if (id.isEmpty || _googleUser == null) {
+      setState(() => notice = '請先登入 Google 帳號並填入商品主檔試算表 ID。');
+      return;
+    }
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('上傳商品主檔到雲端'),
+        content: Text('會將手機目前的 ${items.length.toLocaleString()} 筆商品寫進指定試算表並整份讀回比對；如果雲端有手機沒有的商品，會停止上傳以避免遺失資料。'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('取消')),
+          FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('上傳並核對')),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    setState(() { busy = true; syncNotice = null; notice = '正在上傳商品主檔並回讀核對…'; });
+    try {
+      final api = await _sheetsApi();
+      final metadata = await api.spreadsheets.get(id);
+      final titles = metadata.sheets?.map((sheet) => sheet.properties?.title).whereType<String>().toList() ?? <String>[];
+      if (titles.isEmpty) throw StateError('試算表內沒有工作表。');
+      final title = titles.contains('商品主檔') ? '商品主檔' : titles.first;
+      final existingResult = await api.spreadsheets.values.get(id, '${quoteSheetTitle(title)}!A:O');
+      final existing = existingResult.values ?? <List<Object?>>[];
+      if (existing.isNotEmpty) {
+        validateStockHeader(existing.first);
+        final existingRecords = await _readSheetRows(api, id, title);
+        if (existingRecords.isNotEmpty) {
+          throw StateError('雲端已有 ${existingRecords.length} 筆商品。為避免整份上傳覆蓋雲端較新的修改，已停止；請改用「從雲端同步到手機」。');
+        }
+      } else if (items.isEmpty) {
+        throw StateError('手機沒有商品資料，無法上傳空白商品主檔。');
+      }
+      final rows = <List<Object?>>[stockMasterHeaders, ...items.map((item) => item.toSheetRow())];
+      final requiredRows = rows.length;
+      final existingRowCount = metadata.sheets?.firstWhere((sheet) => sheet.properties?.title == title).properties?.gridProperties?.rowCount ?? requiredRows;
+      final sheetId = metadata.sheets?.firstWhere((sheet) => sheet.properties?.title == title).properties?.sheetId;
+      if (sheetId == null) throw StateError('試算表分頁缺少識別資料。');
+      if (requiredRows > existingRowCount) {
+        await api.spreadsheets.batchUpdate(
+          sheets.BatchUpdateSpreadsheetRequest(requests: [
+            sheets.Request(updateSheetProperties: sheets.UpdateSheetPropertiesRequest(
+              properties: sheets.SheetProperties(sheetId: sheetId, gridProperties: sheets.GridProperties(rowCount: requiredRows, columnCount: stockMasterHeaders.length)),
+              fields: 'gridProperties.rowCount,gridProperties.columnCount',
+            )),
+          ]),
+          id,
+        );
+      }
+      await api.spreadsheets.values.update(
+        sheets.ValueRange(values: rows), id, '${quoteSheetTitle(title)}!A1:O$requiredRows', valueInputOption: 'RAW',
+      );
+      final verifiedResult = await api.spreadsheets.values.get(id, '${quoteSheetTitle(title)}!A1:O$requiredRows');
+      final verified = verifiedResult.values ?? <List<Object?>>[];
+      if (verified.length != rows.length) throw StateError('回讀列數 ${verified.length} 與送出列數 ${rows.length} 不一致。');
+      for (var index = 0; index < rows.length; index++) {
+        if (!sameSheetRow(rows[index], verified[index])) throw StateError('第 $index 列回讀值與上傳內容不一致。');
+      }
+      final cloudItems = items.map((item) => StockItem.fromSheet(item.toSheetRow())).toList();
+      final now = DateTime.now().millisecondsSinceEpoch;
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString('stock_baseline', jsonEncode(cloudItems.map((item) => item.toJson()).toList()));
+      await prefs.setString('stock_items', jsonEncode(cloudItems.map((item) => item.toJson()).toList()));
+      await prefs.setString('spreadsheet_id', id);
+      await prefs.setString('master_source', 'Google 試算表');
+      await prefs.setInt('master_loaded_at', now);
+      if (!mounted) return;
+      setState(() {
+        items = cloudItems;
+        sourceName = 'Google 試算表';
+        loadedAt = now;
+        notice = '已上傳並讀回核對 ${cloudItems.length.toLocaleString()} 筆商品到「$title」。';
+      });
+    } catch (error) {
+      if (mounted) setState(() => notice = '上傳未完成，手機資料保留：$error');
+    } finally {
+      if (mounted) setState(() => busy = false);
+    }
   }
 
   String get _loadedText {
@@ -446,9 +799,11 @@ class _InventoryHomeState extends State<InventoryHome> {
           SizedBox(height: 54, child: FilledButton.icon(onPressed: _scanBarcode, icon: const Icon(Icons.camera_alt_outlined), label: const Text('開啟相機掃碼'))),
           const SizedBox(height: 8),
           OutlinedButton.icon(key: const ValueKey('manual-lookup-button'), onPressed: _manualLookup, icon: const Icon(Icons.keyboard), label: const Text('手動輸入條碼或商品編號')),
+          const SizedBox(height: 8),
+          OutlinedButton.icon(onPressed: busy ? null : _syncNow, icon: const Icon(Icons.cloud_sync_outlined), label: const Text('同步雲端並核對')),
         ]))),
         const SizedBox(height: 10),
-        Card(child: ListTile(leading: const Icon(Icons.offline_bolt_outlined), title: const Text('離線可用'), subtitle: const Text('掃碼與商品查詢讀取手機保存的最近一次總表；本機修改不會自動回寫雲端。'))),
+        Card(child: ListTile(leading: const Icon(Icons.offline_bolt_outlined), title: const Text('離線可用'), subtitle: const Text('查詢使用手機最近一次下載的商品；修改先保存於手機，有網路時會回寫 Google 試算表並讀回確認。'))),
       ]);
 
   Widget _productsPage() => Column(children: [
@@ -487,12 +842,18 @@ class _InventoryHomeState extends State<InventoryHome> {
         if (signedEmail == null) OutlinedButton.icon(onPressed: busy ? null : _loginGoogle, icon: const Icon(Icons.login), label: const Text('使用 Google 帳號登入')),
         TextField(controller: _sheetIdController, decoration: const InputDecoration(labelText: '商品主檔試算表網址或 ID', border: OutlineInputBorder())),
         const SizedBox(height: 10),
-        FilledButton.icon(onPressed: busy ? null : () { Navigator.pop(context); _downloadMaster(); }, icon: const Icon(Icons.download), label: const Text('下載並取代手機總表')),
+        FilledButton.icon(onPressed: busy ? null : () { Navigator.pop(context); _downloadMaster(); }, icon: const Icon(Icons.download), label: const Text('從雲端同步到手機')),
+        const SizedBox(height: 8),
+        OutlinedButton.icon(onPressed: busy ? null : () { Navigator.pop(context); _uploadLocalMaster(); }, icon: const Icon(Icons.cloud_upload_outlined), label: const Text('上傳商品主檔並核對')),
       ]),
     ));
   }
 
-  Widget _noticeCard() => Card(color: const Color(0xFFE9F1EF), child: Padding(padding: const EdgeInsets.all(12), child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [const Icon(Icons.info_outline, size: 18, color: brand), const SizedBox(width: 8), Expanded(child: Text(notice)), if (busy) const Padding(padding: EdgeInsets.only(left: 8), child: SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2)))])));
+  Widget _noticeCard() => Column(children: [
+    Card(color: const Color(0xFFE9F1EF), child: Padding(padding: const EdgeInsets.all(12), child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [const Icon(Icons.info_outline, size: 18, color: brand), const SizedBox(width: 8), Expanded(child: Text(notice)), if (busy) const Padding(padding: EdgeInsets.only(left: 8), child: SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2)))]))),
+    if (syncNotice != null) Card(color: const Color(0xFFFFF4DB), child: Padding(padding: const EdgeInsets.all(12), child: Text(syncNotice!))),
+  ]);
+
 }
 
 class _ItemDetails extends StatelessWidget {
