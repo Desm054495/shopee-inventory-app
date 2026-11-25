@@ -70,6 +70,7 @@ class StockItem {
     this.buyPriceStatus = '未比價',
     this.buyPriceCheckedAt = 0,
     this.photos = const [],
+    this.priceHistory = const [],
     this.id = '',
   });
 
@@ -93,6 +94,9 @@ class StockItem {
   String buyPriceStatus;
   int buyPriceCheckedAt;
   List<String> photos;
+
+  /// 價格變更歷史：新的一筆在最前面，最多 50 筆
+  List<Map<String, dynamic>> priceHistory;
   String id;
 
   factory StockItem.fromMap(Map<String, dynamic> map) => StockItem(
@@ -116,6 +120,7 @@ class StockItem {
         buyPriceStatus: '${map['buyPriceStatus'] ?? '未比價'}',
         buyPriceCheckedAt: _int(map['buyPriceCheckedAt']),
         photos: _stringList(map['photos']),
+        priceHistory: _historyList(map['priceHistory']),
         id: '${map['id'] ?? ''}',
       );
 
@@ -141,6 +146,7 @@ class StockItem {
         buyPriceStatus: _cell(row, 17).isEmpty ? '未比價' : _cell(row, 17),
         buyPriceCheckedAt: _int(_cell(row, 18)),
         photos: _splitCell(_cell(row, 19)),
+        priceHistory: _historyList(_cell(row, 20)),
       );
 
   Map<String, dynamic> toJson() => {
@@ -164,6 +170,7 @@ class StockItem {
         'buyPriceStatus': buyPriceStatus,
         'buyPriceCheckedAt': buyPriceCheckedAt,
         'photos': photos,
+        'priceHistory': priceHistory,
         'id': id,
       };
 
@@ -188,6 +195,7 @@ class StockItem {
         buyPriceStatus,
         buyPriceCheckedAt,
         photos.join('|'),
+        priceHistory.isEmpty ? '' : jsonEncode(priceHistory),
       ];
 
   String get priceText => price == 0 ? '未填' : price.toStringAsFixed(price % 1 == 0 ? 0 : 2);
@@ -202,6 +210,69 @@ StockItem? findProduct(List<StockItem> items, String input) {
   return null;
 }
 
+/// 一筆商品的一個欄位前後差異
+class FieldDiff {
+  FieldDiff(this.label, this.from, this.to, {this.isPrice = false});
+  final String label;
+  final String from;
+  final String to;
+  final bool isPrice;
+}
+
+/// 本次盤點跟下載當時比，哪一筆商品變了什麼
+class ItemDiff {
+  ItemDiff({required this.item, this.base, required this.fields});
+  final StockItem item;
+  final StockItem? base;
+  final List<FieldDiff> fields;
+  bool selected = true;
+  bool get isNew => base == null;
+  String get code => item.code;
+}
+
+String fmtMoney(num value) => value == value.roundToDouble() ? value.toStringAsFixed(0) : value.toStringAsFixed(1);
+
+List<ItemDiff> computeItemDiffs(List<StockItem> items, List<StockItem> baseline) {
+  final byCode = <String, StockItem>{for (final entry in baseline) entry.code.trim().toUpperCase(): entry};
+  final result = <ItemDiff>[];
+  for (final item in items) {
+    final base = byCode[item.code.trim().toUpperCase()];
+    final fields = <FieldDiff>[];
+    if (base != null) {
+      void text(String label, String before, String after) {
+        if (before.trim() == after.trim()) return;
+        fields.add(FieldDiff(label, before.trim().isEmpty ? '（空）' : before, after.trim().isEmpty ? '（空）' : after));
+      }
+
+      void number(String label, num before, num after, {bool isPrice = false}) {
+        if (before == after) return;
+        fields.add(FieldDiff(label, fmtMoney(before), fmtMoney(after), isPrice: isPrice));
+      }
+
+      text('品名', base.name, item.name);
+      text('型號', base.model, item.model);
+      text('庫位', base.location, item.location);
+      number('系統庫存', base.systemQty, item.systemQty);
+      number('採購價', base.cost, item.cost, isPrice: true);
+      number('售價', base.price, item.price, isPrice: true);
+      number('最低售價', base.minPrice, item.minPrice, isPrice: true);
+      text('狀態', base.status, item.status);
+      final beforeBarcode = base.barcodes.join('、');
+      final afterBarcode = item.barcodes.join('、');
+      text('條碼', beforeBarcode.isEmpty ? '（沒有）' : beforeBarcode, afterBarcode.isEmpty ? '（沒有）' : afterBarcode);
+      text('備註', base.note, item.note);
+    }
+    if (base == null || fields.isNotEmpty) {
+      result.add(ItemDiff(item: item, base: base, fields: fields));
+    }
+  }
+  result.sort((left, right) {
+    if (left.isNew != right.isNew) return left.isNew ? -1 : 1;
+    return left.item.location.compareTo(right.item.location);
+  });
+  return result;
+}
+
 class InventoryHome extends StatefulWidget {
   const InventoryHome({super.key});
 
@@ -212,6 +283,9 @@ class InventoryHome extends StatefulWidget {
 class _InventoryHomeState extends State<InventoryHome> {
   final TextEditingController _searchController = TextEditingController();
   List<StockItem> items = [];
+
+  /// 下載當時的資料，用來算「本次盤點」改了哪些東西
+  List<StockItem> baseline = [];
   String query = '';
   String notice = '請先下載最新商品資料；下載完就能掃碼、查商品、現場建檔。';
   String sourceName = '尚未下載';
@@ -241,9 +315,17 @@ class _InventoryHomeState extends State<InventoryHome> {
             .map((row) => StockItem.fromMap(Map<String, dynamic>.from(row)))
             .where((item) => item.code.isNotEmpty)
             .toList();
+    final baselineRaw = prefs.getString('stock_baseline');
+    final baselineDecoded = baselineRaw == null
+        ? <StockItem>[]
+        : (jsonDecode(baselineRaw) as List)
+            .map((row) => StockItem.fromMap(Map<String, dynamic>.from(row)))
+            .where((item) => item.code.isNotEmpty)
+            .toList();
     if (!mounted) return;
     setState(() {
       items = decoded;
+      baseline = baselineDecoded;
       sourceName = prefs.getString('master_source') ?? (decoded.isEmpty ? '尚未下載' : 'CubeLV');
       loadedAt = prefs.getInt('master_loaded_at');
       ready = decoded.isNotEmpty;
@@ -287,11 +369,14 @@ class _InventoryHomeState extends State<InventoryHome> {
       final now = DateTime.now().millisecondsSinceEpoch;
       final prefs = await SharedPreferences.getInstance();
       await prefs.setString('stock_items', jsonEncode(downloaded.map((item) => item.toJson()).toList()));
+      await prefs.setString('stock_baseline', jsonEncode(downloaded.map((item) => item.toJson()).toList()));
       await prefs.setString('master_source', 'CubeLV');
       await prefs.setInt('master_loaded_at', now);
       if (!mounted) return;
       setState(() {
         items = downloaded;
+        // 基準要另外拷一份，否則改本機資料會連基準一起改，比對永遠顯示沒變
+        baseline = downloaded.map((item) => StockItem.fromMap(Map<String, dynamic>.from(item.toJson()))).toList();
         sourceName = 'CubeLV';
         loadedAt = now;
         ready = true;
@@ -304,55 +389,59 @@ class _InventoryHomeState extends State<InventoryHome> {
     }
   }
 
-  Future<void> _uploadChanges() async {
+  /// 上傳前先在手機上看「本次盤點差異」，確認要套用的才寫回
+  Future<void> _openPriceAudit() async {
     if (items.isEmpty) return;
+    final diffs = computeItemDiffs(items, baseline);
+    if (diffs.isEmpty) {
+      setState(() => notice = '本次還沒有任何修改。掃到商品改完資料，再回來比對。');
+      return;
+    }
+    final selectedCodes = await Navigator.push<Set<String>>(
+      context,
+      MaterialPageRoute(builder: (_) => PriceAuditPage(diffs: diffs)),
+    );
+    if (selectedCodes == null) return;
+    if (selectedCodes.isEmpty) {
+      if (mounted) setState(() => notice = '已取消，這次沒有上傳任何修改。');
+      return;
+    }
+    await _uploadSelected(selectedCodes);
+  }
+
+  Future<void> _uploadSelected(Set<String> selectedCodes) async {
     setState(() {
       busy = true;
-      notice = '正在上傳手機修改，跟 CubeLV 比對…';
+      notice = '正在上傳 ${selectedCodes.length} 筆修改，跟 CubeLV 比對…';
     });
     try {
-      final rows = items.map((item) => item.toRow()).toList();
+      final baselineByCode = <String, StockItem>{for (final one in baseline) one.code.trim().toUpperCase(): one};
+      final rows = items.map((item) {
+        final key = item.code.trim().toUpperCase();
+        final base = baselineByCode[key];
+        if (base == null || selectedCodes.contains(item.code)) return item.toRow();
+        return base.toRow();
+      }).toList();
       final diff = await callMobile({'action': 'diff', 'rows': rows});
       if (diff['ok'] != true) throw StateError('${diff['error'] ?? '比對失敗'}');
-      final changes = (diff['changes'] as List?) ?? <dynamic>[];
+      final changeCount = _int(diff['changeCount']);
       final missing = _int(diff['missing']);
-      if (changes.isEmpty && missing == 0) {
-        if (mounted) setState(() => notice = '沒有需要上傳的修改。');
-        return;
-      }
-      if (!mounted) return;
-      final confirmed = await showDialog<bool>(
-        context: context,
-        builder: (dialogContext) => AlertDialog(
-          title: const Text('比對結果'),
-          content: SizedBox(
-            width: double.maxFinite,
-            child: ListView(shrinkWrap: true, children: [
-              Text('${changes.length} 筆有變更、$missing 筆是新商品。'),
-              const SizedBox(height: 8),
-              ...changes.take(12).map((entry) {
-                final map = entry is Map ? entry : <String, dynamic>{};
-                final fields = (map['fields'] as List?)?.map((one) => '$one').join('；') ?? '';
-                return Padding(
-                  padding: const EdgeInsets.only(bottom: 6),
-                  child: Text('${map['name'] ?? map['code']}\n$fields', style: const TextStyle(fontSize: 12, color: Colors.black54)),
-                );
-              }),
-              if (changes.length > 12) Text('…還有 ${changes.length - 12} 筆', style: const TextStyle(fontSize: 12, color: Colors.black54)),
-            ]),
-          ),
-          actions: [
-            TextButton(onPressed: () => Navigator.pop(dialogContext, false), child: const Text('取消')),
-            FilledButton(onPressed: () => Navigator.pop(dialogContext, true), child: const Text('套用寫回 CubeLV')),
-          ],
-        ),
-      );
-      if (confirmed != true) {
-        if (mounted) setState(() => notice = '已取消，CubeLV 沒有變動。');
+      if (changeCount == 0 && missing == 0) {
+        if (mounted) setState(() => notice = 'CubeLV 的資料跟手機一樣，沒有需要寫回的修改。');
         return;
       }
       final applied = await callMobile({'action': 'apply', 'rows': rows, 'createMissing': true});
       if (applied['ok'] != true) throw StateError('${applied['error'] ?? '寫回失敗'}');
+      final nextBaseline = <String, StockItem>{};
+      for (final item in items) {
+        final key = item.code.trim().toUpperCase();
+        final base = baselineByCode[key];
+        final keep = base == null || selectedCodes.contains(item.code) ? item : base;
+        nextBaseline[key] = StockItem.fromMap(Map<String, dynamic>.from(keep.toJson()));
+      }
+      baseline = nextBaseline.values.toList();
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString('stock_baseline', jsonEncode(baseline.map((one) => one.toJson()).toList()));
       if (mounted) {
         setState(() => notice = '已寫回 CubeLV：更新 ${applied['updated'] ?? 0} 筆、新增 ${applied['created'] ?? 0} 筆。');
       }
@@ -549,9 +638,9 @@ class _InventoryHomeState extends State<InventoryHome> {
         actions: [
           IconButton(
             key: const ValueKey('upload-button'),
-            onPressed: busy ? null : _uploadChanges,
-            icon: const Icon(Icons.cloud_upload_outlined),
-            tooltip: '上傳修改到 CubeLV',
+            onPressed: busy ? null : _openPriceAudit,
+            icon: const Icon(Icons.fact_check_outlined),
+            tooltip: '比對本次盤點差異',
           ),
           IconButton(
             key: const ValueKey('download-button'),
@@ -580,9 +669,9 @@ class _InventoryHomeState extends State<InventoryHome> {
             const SizedBox(height: 24),
             const Icon(Icons.inventory_2_outlined, size: 56, color: brand),
             const SizedBox(height: 14),
-            const Text('先下載最新商品資料', textAlign: TextAlign.center, style: TextStyle(fontSize: 23, fontWeight: FontWeight.bold)),
+            const Text('進貨價錢盤點', textAlign: TextAlign.center, style: TextStyle(fontSize: 23, fontWeight: FontWeight.bold)),
             const SizedBox(height: 8),
-            const Text('資料直接從 CubeLV 下載並保存在手機，下載後可離線查詢；資料來源已設定好，不用填網址。', textAlign: TextAlign.center),
+            const Text('先從 CubeLV 下載商品資料，之後掃到商品看採購價、當場改；改完先在手機比對本次差異，確認了才上傳。', textAlign: TextAlign.center),
             const SizedBox(height: 20),
             _noticeCard(),
             const SizedBox(height: 14),
@@ -605,9 +694,9 @@ class _InventoryHomeState extends State<InventoryHome> {
         Card(child: Padding(padding: const EdgeInsets.all(18), child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
           const Icon(Icons.qr_code_scanner, size: 54, color: brand),
           const SizedBox(height: 10),
-          const Text('掃碼查商品／建檔', textAlign: TextAlign.center, style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold)),
+          const Text('進貨價錢盤點', textAlign: TextAlign.center, style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold)),
           const SizedBox(height: 6),
-          Text('手機上有 ${items.length.toLocaleString()} 筆商品', textAlign: TextAlign.center, style: const TextStyle(color: Colors.black54)),
+          Text('掃到商品看採購價，有變動當場改；本次改幾筆，按右上角比對就看得到。\n手機上有 ${items.length.toLocaleString()} 筆商品', textAlign: TextAlign.center, style: const TextStyle(color: Colors.black54, fontSize: 13)),
           const SizedBox(height: 16),
           SizedBox(height: 54, child: FilledButton.icon(onPressed: _scanBarcode, icon: const Icon(Icons.camera_alt_outlined), label: const Text('開啟相機掃碼'))),
           const SizedBox(height: 8),
@@ -674,6 +763,229 @@ class _InventoryHomeState extends State<InventoryHome> {
       );
 }
 
+/// 上傳前先看「本次盤點差異」：清單一次掃過所有變更，單品一筆一筆對照。
+class PriceAuditPage extends StatefulWidget {
+  const PriceAuditPage({super.key, required this.diffs});
+  final List<ItemDiff> diffs;
+
+  @override
+  State<PriceAuditPage> createState() => _PriceAuditPageState();
+}
+
+class _PriceAuditPageState extends State<PriceAuditPage> {
+  String mode = 'list';
+  late final Set<String> selected;
+
+  @override
+  void initState() {
+    super.initState();
+    selected = widget.diffs.map((entry) => entry.code).toSet();
+  }
+
+  int get newCount => widget.diffs.where((entry) => entry.isNew).length;
+
+  void toggle(String code) {
+    setState(() {
+      if (selected.contains(code)) {
+        selected.remove(code);
+      } else {
+        selected.add(code);
+      }
+    });
+  }
+
+  Color deltaColor(FieldDiff field) {
+    if (!field.isPrice) return Colors.black87;
+    final before = double.tryParse(field.from.replaceAll(',', ''));
+    final after = double.tryParse(field.to.replaceAll(',', ''));
+    if (before == null || after == null || before == after) return Colors.black87;
+    return after > before ? const Color(0xFFC62828) : const Color(0xFF2E7D32);
+  }
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+        appBar: AppBar(
+          title: const Text('本次盤點差異'),
+          actions: [
+            TextButton(
+              onPressed: () => setState(() {
+                if (selected.length == widget.diffs.length) {
+                  selected.clear();
+                } else {
+                  selected
+                    ..clear()
+                    ..addAll(widget.diffs.map((entry) => entry.code));
+                }
+              }),
+              child: Text(selected.length == widget.diffs.length ? '全部取消' : '全部選取'),
+            ),
+          ],
+        ),
+        body: SafeArea(
+          child: Column(children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 10, 16, 6),
+              child: Row(children: [
+                Expanded(
+                  child: Text(
+                    '${widget.diffs.length} 筆有變更${newCount > 0 ? '（其中 $newCount 筆是新商品）' : ''} · 已選 ${selected.length} 筆',
+                    style: const TextStyle(fontSize: 13, color: Colors.black54),
+                  ),
+                ),
+              ]),
+            ),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16),
+              child: SegmentedButton<String>(
+                segments: const [
+                  ButtonSegment(value: 'list', label: Text('清單'), icon: Icon(Icons.list_alt)),
+                  ButtonSegment(value: 'single', label: Text('單品'), icon: Icon(Icons.view_carousel_outlined)),
+                ],
+                selected: {mode},
+                onSelectionChanged: (value) => setState(() => mode = value.first),
+              ),
+            ),
+            const SizedBox(height: 6),
+            Expanded(child: mode == 'list' ? _listView() : _singleView()),
+            Container(
+              padding: const EdgeInsets.fromLTRB(16, 10, 16, 14),
+              decoration: const BoxDecoration(color: Colors.white, border: Border(top: BorderSide(color: Color(0xFFE2E8E6)))),
+              child: SizedBox(
+                height: 52,
+                child: FilledButton.icon(
+                  onPressed: selected.isEmpty ? null : () => Navigator.pop(context, Set<String>.from(selected)),
+                  icon: const Icon(Icons.cloud_upload_outlined),
+                  label: Text('確認並上傳 ${selected.length} 筆'),
+                ),
+              ),
+            ),
+          ]),
+        ),
+      );
+
+  Widget _listView() => ListView.builder(
+        padding: const EdgeInsets.fromLTRB(12, 4, 12, 12),
+        itemCount: widget.diffs.length,
+        itemBuilder: (context, index) {
+          final diff = widget.diffs[index];
+          final checked = selected.contains(diff.code);
+          return Card(
+            margin: const EdgeInsets.symmetric(vertical: 4),
+            child: InkWell(
+              onTap: () => toggle(diff.code),
+              borderRadius: BorderRadius.circular(12),
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(4, 6, 12, 8),
+                child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                  Checkbox(value: checked, onChanged: (value) => toggle(diff.code)),
+                  Expanded(
+                    child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                      Row(children: [
+                        Expanded(
+                          child: Text(
+                            diff.item.name.isEmpty ? '（沒有品名）' : diff.item.name,
+                            style: const TextStyle(fontWeight: FontWeight.w600),
+                          ),
+                        ),
+                        if (diff.isNew)
+                          Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                            decoration: BoxDecoration(color: const Color(0xFFE9F1EF), borderRadius: BorderRadius.circular(10)),
+                            child: const Text('新建', style: TextStyle(fontSize: 11, color: brand)),
+                          ),
+                      ]),
+                      Text('${diff.item.code} · ${diff.item.location.isEmpty ? '未填庫位' : diff.item.location}',
+                          style: const TextStyle(fontSize: 12, color: Colors.black54)),
+                      const SizedBox(height: 4),
+                      ...diff.fields.map((field) => Padding(
+                            padding: const EdgeInsets.only(top: 2),
+                            child: RichText(
+                              text: TextSpan(
+                                style: const TextStyle(fontSize: 13, color: Colors.black87),
+                                children: [
+                                  TextSpan(text: '${field.label}　', style: const TextStyle(color: Colors.black54)),
+                                  TextSpan(text: field.from),
+                                  const TextSpan(text: '  →  '),
+                                  TextSpan(text: field.to, style: TextStyle(fontWeight: FontWeight.w600, color: deltaColor(field))),
+                                ],
+                              ),
+                            ),
+                          )),
+                    ]),
+                  ),
+                ]),
+              ),
+            ),
+          );
+        },
+      );
+
+  Widget _singleView() => ListView.builder(
+        padding: const EdgeInsets.fromLTRB(12, 4, 12, 12),
+        itemCount: widget.diffs.length,
+        itemBuilder: (context, index) {
+          final diff = widget.diffs[index];
+          final checked = selected.contains(diff.code);
+          final item = diff.item;
+          return Card(
+            margin: const EdgeInsets.symmetric(vertical: 6),
+            child: InkWell(
+              onTap: () => toggle(diff.code),
+              borderRadius: BorderRadius.circular(12),
+              child: Padding(
+                padding: const EdgeInsets.all(12),
+                child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                  Row(children: [
+                    Checkbox(value: checked, onChanged: (value) => toggle(diff.code)),
+                    if (item.photos.isNotEmpty)
+                      ClipRRect(
+                        borderRadius: BorderRadius.circular(8),
+                        child: Image.network(item.photos.first, width: 48, height: 48, fit: BoxFit.cover,
+                            errorBuilder: (context, error, stack) => const SizedBox(width: 48, height: 48, child: Icon(Icons.broken_image_outlined))),
+                      ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                        Text(item.name.isEmpty ? '（沒有品名）' : item.name, style: const TextStyle(fontWeight: FontWeight.w600)),
+                        Text('${item.code}${diff.isNew ? ' · 新建' : ''}', style: const TextStyle(fontSize: 12, color: Colors.black54)),
+                      ]),
+                    ),
+                  ]),
+                  const SizedBox(height: 8),
+                  if (diff.isNew)
+                    const Text('新商品，會直接用上面的資料建檔上傳。', style: TextStyle(fontSize: 12, color: Colors.black54))
+                  else ...[
+                    Row(children: const [
+                      SizedBox(width: 70, child: Text('欄位', style: TextStyle(fontSize: 11, color: Colors.black54))),
+                      Expanded(flex: 4, child: Text('目前（下載當時）', style: TextStyle(fontSize: 11, color: Colors.black54))),
+                      Expanded(flex: 4, child: Text('本次盤點', style: TextStyle(fontSize: 11, color: Colors.black54))),
+                    ]),
+                    const Divider(height: 8),
+                    ...diff.fields.map((field) => Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 3),
+                          child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                            SizedBox(width: 70, child: Text(field.label, style: const TextStyle(fontSize: 13, color: Colors.black54))),
+                            Expanded(flex: 4, child: Text(field.from, style: const TextStyle(fontSize: 13, color: Colors.black45))),
+                            Expanded(
+                              flex: 4,
+                              child: Row(children: [
+                                const Text('→ ', style: TextStyle(fontSize: 13, color: Colors.black38)),
+                                Expanded(
+                                  child: Text(field.to, style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700, color: deltaColor(field))),
+                                ),
+                              ]),
+                            ),
+                          ]),
+                        )),
+                  ],
+                ]),
+              ),
+            ),
+          );
+        },
+      );
+}
+
 class ItemDetails extends StatelessWidget {
   const ItemDetails({super.key, required this.item});
   final StockItem item;
@@ -716,6 +1028,13 @@ class ItemDetails extends StatelessWidget {
             _detail('條碼', item.barcodes.isEmpty ? '尚未綁定' : item.barcodes.join('、')),
             _detail('採購價', item.cost == 0 ? '未填' : item.cost.toStringAsFixed(item.cost % 1 == 0 ? 0 : 2)),
             _detail('售價', item.priceText),
+            if (item.priceHistory.isNotEmpty)
+              _detail('最近改價', () {
+                final last = item.priceHistory.first;
+                final at = DateTime.fromMillisecondsSinceEpoch(_int(last['at'])).toLocal().toString().substring(0, 16);
+                return '$at　採購價 ${fmtMoney(_double(last['oldCost']))} → ${fmtMoney(_double(last['newCost']))}、'
+                    '售價 ${fmtMoney(_double(last['oldPrice']))} → ${fmtMoney(_double(last['newPrice']))}';
+              }()),
             _detail('狀態', item.status),
             if (item.note.isNotEmpty) _detail('備註', item.note),
             const SizedBox(height: 12),
@@ -951,6 +1270,33 @@ class _ItemEditorState extends State<ItemEditor> {
   late bool shopee;
   late bool ruten;
   late List<String> barcodes;
+  bool syncPrice = true;
+
+  /// 進貨價錢盤點：改採購價時，售價按同比例跟著改
+  void _applyCostSync() {
+    if (!syncPrice) return;
+    final newCost = double.tryParse(fields['採購價']!.text.trim()) ?? 0;
+    final baseCost = widget.item.cost;
+    final basePrice = widget.item.price;
+    final double next;
+    if (baseCost <= 0) {
+      next = newCost;
+    } else if (newCost == baseCost) {
+      next = basePrice;
+    } else {
+      next = (basePrice * newCost / baseCost).roundToDouble();
+    }
+    fields['售價']!.text = fmtMoney(next);
+    setState(() {});
+  }
+
+  double get _currentCost => double.tryParse(fields['採購價']?.text.trim() ?? '') ?? widget.item.cost;
+  bool get _costChanged => fields['採購價'] != null && _currentCost != widget.item.cost;
+  double get _costPercent {
+    final base = widget.item.cost;
+    if (base <= 0) return 0;
+    return (_currentCost - base) / base * 100;
+  }
 
   @override
   void initState() {
@@ -1023,9 +1369,34 @@ class _ItemEditorState extends State<ItemEditor> {
                     keyboardType: ['系統庫存', '採購價', '售價', '最低售價'].contains(entry.key)
                         ? const TextInputType.numberWithOptions(decimal: true)
                         : TextInputType.text,
+                    onChanged: entry.key == '採購價'
+                        ? (value) {
+                            _applyCostSync();
+                          }
+                        : null,
                     decoration: InputDecoration(labelText: entry.key, border: const OutlineInputBorder(), isDense: true),
                   ),
                 )),
+            SwitchListTile(
+              title: const Text('改採購價時，售價按同比例跟著改'),
+              subtitle: const Text('售價 = 原售價 ×（新採購價 ÷ 原採購價），會留下價格變更紀錄'),
+              value: syncPrice,
+              onChanged: (value) => setState(() {
+                syncPrice = value;
+                if (value) _applyCostSync();
+              }),
+              contentPadding: EdgeInsets.zero,
+            ),
+            if (_costChanged)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 10),
+                child: Text(
+                  '採購價 ${fmtMoney(widget.item.cost)} → ${fmtMoney(_currentCost)}'
+                  '（${_costPercent >= 0 ? '+' : ''}${_costPercent.toStringAsFixed(0)}%），'
+                  '售價 ${fmtMoney(widget.item.price)} → ${fields['售價']!.text}',
+                  style: const TextStyle(fontSize: 12, color: brand, fontWeight: FontWeight.w600),
+                ),
+              ),
             DropdownButtonFormField<String>(
               initialValue: ['正常', '待確認', '已下架'].contains(status) ? status : '正常',
               decoration: const InputDecoration(labelText: '狀態', border: OutlineInputBorder()),
@@ -1060,6 +1431,19 @@ class _ItemEditorState extends State<ItemEditor> {
 
   void _save() {
     final item = widget.item;
+    final newCost = double.tryParse(fields['採購價']!.text.trim()) ?? 0;
+    final newPrice = double.tryParse(fields['售價']!.text.trim()) ?? 0;
+    final history = [...item.priceHistory];
+    if (newCost != item.cost || newPrice != item.price) {
+      history.insert(0, {
+        'at': DateTime.now().millisecondsSinceEpoch,
+        'oldCost': item.cost,
+        'newCost': newCost,
+        'oldPrice': item.price,
+        'newPrice': newPrice,
+        'note': '手機進貨價錢盤點',
+      });
+    }
     final changed = StockItem(
       id: item.id,
       code: item.code,
@@ -1069,8 +1453,8 @@ class _ItemEditorState extends State<ItemEditor> {
       brandName: fields['廠牌']!.text.trim(),
       location: fields['庫存位置']!.text.trim(),
       systemQty: int.tryParse(fields['系統庫存']!.text) ?? 0,
-      cost: double.tryParse(fields['採購價']!.text) ?? 0,
-      price: double.tryParse(fields['售價']!.text) ?? 0,
+      cost: newCost,
+      price: newPrice,
       minPrice: double.tryParse(fields['最低售價']!.text) ?? 0,
       shopeeListed: shopee,
       rutenListed: ruten,
@@ -1082,6 +1466,7 @@ class _ItemEditorState extends State<ItemEditor> {
       buyPriceStatus: item.buyPriceStatus,
       buyPriceCheckedAt: item.buyPriceCheckedAt,
       photos: item.photos,
+      priceHistory: history.take(50).toList(),
     );
     Navigator.pop(context, changed);
   }
@@ -1137,6 +1522,19 @@ int _int(Object? value) => int.tryParse('$value') ?? double.tryParse('$value')?.
 double _double(Object? value) => double.tryParse('$value') ?? 0;
 bool _bool(Object? value) => const ['true', '是', '1', 'yes', 'y'].contains('$value'.trim().toLowerCase());
 List<String> _stringList(Object? value) => value is List ? value.map((one) => '$one').where((one) => one.isNotEmpty).toList() : <String>[];
+List<Map<String, dynamic>> _historyList(Object? value) {
+  dynamic raw = value;
+  if (raw is String) {
+    if (raw.trim().isEmpty) return <Map<String, dynamic>>[];
+    try {
+      raw = jsonDecode(raw);
+    } catch (_) {
+      return <Map<String, dynamic>>[];
+    }
+  }
+  if (raw is! List) return <Map<String, dynamic>>[];
+  return raw.whereType<Map>().map((one) => Map<String, dynamic>.from(one)).toList();
+}
 List<String> _splitCell(String value) => value.trim().isEmpty
     ? <String>[]
     : value.split(RegExp(r'[|,，、;；\s]+')).map((one) => one.trim()).where((one) => one.isNotEmpty).toList();

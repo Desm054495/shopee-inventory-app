@@ -9,7 +9,7 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.text('蝦皮商品盤點'), findsOneWidget);
-    expect(find.text('先下載最新商品資料'), findsOneWidget);
+    expect(find.text('進貨價錢盤點'), findsWidgets);
     expect(find.text('下載最新資料'), findsOneWidget);
     expect(find.text('掃碼'), findsNothing);
   });
