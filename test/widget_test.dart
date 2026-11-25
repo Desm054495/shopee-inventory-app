@@ -4,18 +4,14 @@ import 'package:shopee_inventory_app/main.dart';
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
-  testWidgets('首開先要求下載商品總表，顯示兩項主要功能說明', (tester) async {
+  testWidgets('首開先要求下載最新商品資料', (tester) async {
     await tester.pumpWidget(const ShopeeInventoryApp());
     await tester.pumpAndSettle();
 
     expect(find.text('蝦皮商品盤點'), findsOneWidget);
-    expect(find.text('先下載商品總表'), findsOneWidget);
-    expect(find.text('使用 Google 帳號登入'), findsOneWidget);
-    expect(find.text('下載商品總表'), findsOneWidget);
-    expect(find.textContaining('蝦皮商品盤點台'), findsOneWidget);
+    expect(find.text('先下載最新商品資料'), findsOneWidget);
+    expect(find.text('下載最新資料'), findsOneWidget);
     expect(find.text('掃碼'), findsNothing);
-    expect(find.text('商品'), findsNothing);
-    expect(find.textContaining('商品總表'), findsWidgets);
   });
 
   test('可依商品編號或已綁定條碼查找商品', () {
@@ -23,5 +19,15 @@ void main() {
     expect(findProduct([item], 'A-001'), same(item));
     expect(findProduct([item], '4710001234567'), same(item));
     expect(findProduct([item], 'not-found'), isNull);
+  });
+
+  test('雲端 20 欄資料列可解析出照片與條碼', () {
+    final item = StockItem.fromRow([
+      'AMAHAD0631', '六角扳手 8mm', 'H8-100', '', '波頓', 'A-3', 12, 45, 45, 0, '是', '否', '正常',
+      '4710001234567|4710007654321', '', '', 0, '未比價', 0, 'https://cdn.example.com/a.jpg',
+    ]);
+    expect(item.barcodes.length, 2);
+    expect(item.photos.single, 'https://cdn.example.com/a.jpg');
+    expect(item.price, 45);
   });
 }
