@@ -278,6 +278,95 @@ List<ItemDiff> computeItemDiffs(List<StockItem> items, List<StockItem> baseline)
   return result;
 }
 
+/// 編號結尾的 -2、-3 是規格序號；沒有後綴回 0。
+int specSuffixOf(String code) {
+  final match = RegExp(r'^(.+)-(\d+)$').firstMatch(code.trim());
+  if (match == null) return 0;
+  final suffix = int.tryParse(match.group(2)!) ?? 0;
+  return suffix >= 1 ? suffix : 0;
+}
+
+/// 原編號：TAOHAD2859-2 回 TAOHAD2859。
+String baseCodeOf(String code) {
+  final match = RegExp(r'^(.+)-(\d+)$').firstMatch(code.trim());
+  return match == null ? code.trim() : match.group(1)!;
+}
+
+/// 比對規格文字用：去掉空白、標點、大小寫差異。
+String specKeyOf(String text) => text
+    .toLowerCase()
+    .replaceAll(RegExp(r'''[\s\-_/\\|,，、;；:：()（）\[\]【】{}<>《》"'“”‘’+*×~!?！？.。]'''), '');
+
+/// 規格標示：型號；沒填型號時，後綴那筆寫「未填型號」。
+String specLabelOf(StockItem item) {
+  final model = item.model.trim();
+  if (model.isNotEmpty) return model;
+  if (specSuffixOf(item.code) > 0) return '未填型號';
+  final name = item.name.trim();
+  return name.isEmpty ? '未填型號' : name;
+}
+
+/// 同一個編號的規格收成一個品項。
+class SpecGroup {
+  SpecGroup(this.code, this.items);
+
+  final String code;
+  final List<StockItem> items;
+
+  StockItem get bare => items.firstWhere(
+        (item) => item.code.trim() == code,
+        orElse: () => items.first,
+      );
+
+  int get totalQty => items.fold(0, (sum, item) => sum + item.systemQty);
+
+  String get name {
+    for (final item in items) {
+      final name = item.name.trim();
+      if (name.isEmpty) continue;
+      if (name == item.model.trim() || name == item.code.trim()) continue;
+      return name;
+    }
+    final fallback = bare.name.trim();
+    return fallback.isEmpty ? code : fallback;
+  }
+
+  /// 每一列的規格文字；型號完全一樣的重複列標「同規格第 N 筆」。
+  List<String> get labels {
+    final seen = <String, int>{};
+    return items.map((item) {
+      final label = specLabelOf(item);
+      final key = specKeyOf(label).isEmpty ? item.code : specKeyOf(label);
+      final occurrence = (seen[key] ?? 0) + 1;
+      seen[key] = occurrence;
+      return occurrence > 1 ? '$label（同規格第 $occurrence 筆）' : label;
+    }).toList();
+  }
+}
+
+/// 只有「原編號那一筆真的存在」時，-2、-3 才當成它的規格；
+/// NEW-20261202-01 這種沒有原編號的，各自是獨立商品。
+List<SpecGroup> groupSpecs(List<StockItem> list) {
+  final codes = list.map((item) => item.code.trim()).toSet();
+  final buckets = <String, List<StockItem>>{};
+  final order = <String>[];
+  for (final item in list) {
+    final code = item.code.trim();
+    final base = baseCodeOf(code);
+    final key = specSuffixOf(code) > 0 && codes.contains(base) ? base : (code.isEmpty ? item.id : code);
+    final bucket = buckets.putIfAbsent(key, () {
+      order.add(key);
+      return <StockItem>[];
+    });
+    bucket.add(item);
+  }
+  return order.map((key) {
+    final grouped = buckets[key]!
+      ..sort((left, right) => specSuffixOf(left.code).compareTo(specSuffixOf(right.code)));
+    return SpecGroup(key, grouped);
+  }).toList();
+}
+
 class InventoryHome extends StatefulWidget {
   const InventoryHome({super.key});
 
@@ -494,6 +583,17 @@ class _InventoryHomeState extends State<InventoryHome> {
     }).toList();
     filtered.sort((left, right) => left.location.compareTo(right.location));
     return filtered;
+  }
+
+  /// 同一個編號的多個規格收成同一個品項；點哪個規格就開哪一筆。
+  List<SpecGroup> get filteredGroups {
+    final groups = groupSpecs(filteredItems);
+    groups.sort((left, right) {
+      final byLocation = left.items.first.location.compareTo(right.items.first.location);
+      if (byLocation != 0) return byLocation;
+      return left.code.compareTo(right.code);
+    });
+    return groups;
   }
 
   Future<void> _scanBarcode() async {
@@ -816,30 +916,64 @@ class _InventoryHomeState extends State<InventoryHome> {
           ),
           onChanged: (value) => setState(() => query = value),
         )),
-        Padding(padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4), child: Align(alignment: Alignment.centerLeft, child: Text('商品 ${filteredItems.length.toLocaleString()} 筆', style: const TextStyle(color: Colors.black54)))),
-        Expanded(child: ListView.builder(
-          itemCount: filteredItems.length,
-          itemBuilder: (context, index) {
-            final item = filteredItems[index];
-            return Card(margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 4), child: ListTile(
-              leading: item.photos.isEmpty
-                  ? null
-                  : ClipRRect(
-                      borderRadius: BorderRadius.circular(8),
-                      child: Image.network(item.photos.first, width: 46, height: 46, fit: BoxFit.cover,
-                          errorBuilder: (context, error, stack) => const Icon(Icons.image_not_supported_outlined)),
-                    ),
-              title: Text(item.name.isEmpty ? '(未填品名)' : item.name, maxLines: 2, overflow: TextOverflow.ellipsis),
-              subtitle: Text('${item.code} · ${item.location.isEmpty ? '未填庫位' : item.location}${item.barcodes.isEmpty ? ' · 無條碼' : ' · 有條碼'}'),
-              trailing: Column(mainAxisAlignment: MainAxisAlignment.center, crossAxisAlignment: CrossAxisAlignment.end, children: [
-                const Text('庫存', style: TextStyle(fontSize: 11, color: Colors.black54)),
-                Text('${item.systemQty}', style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
-              ]),
-              onTap: () => _showDetails(item),
-            ));
-          },
-        )),
+        Padding(padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4), child: Align(alignment: Alignment.centerLeft, child: Text('商品 ${filteredItems.length.toLocaleString()} 筆 · ${filteredGroups.length.toLocaleString()} 個品項', style: const TextStyle(color: Colors.black54)))),
+        Expanded(child: Builder(builder: (context) {
+          final groups = filteredGroups;
+          return ListView.builder(
+            itemCount: groups.length,
+            itemBuilder: (context, index) {
+              final group = groups[index];
+              if (group.items.length > 1) return _specGroupCard(group);
+              final item = group.items.first;
+              return Card(margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 4), child: ListTile(
+                leading: item.photos.isEmpty
+                    ? null
+                    : ClipRRect(
+                        borderRadius: BorderRadius.circular(8),
+                        child: Image.network(item.photos.first, width: 46, height: 46, fit: BoxFit.cover,
+                            errorBuilder: (context, error, stack) => const Icon(Icons.image_not_supported_outlined)),
+                      ),
+                title: Text(item.name.isEmpty ? '(未填品名)' : item.name, maxLines: 2, overflow: TextOverflow.ellipsis),
+                subtitle: Text('${item.code} · ${item.location.isEmpty ? '未填庫位' : item.location}${item.barcodes.isEmpty ? ' · 無條碼' : ' · 有條碼'}'),
+                trailing: Column(mainAxisAlignment: MainAxisAlignment.center, crossAxisAlignment: CrossAxisAlignment.end, children: [
+                  const Text('庫存', style: TextStyle(fontSize: 11, color: Colors.black54)),
+                  Text('${item.systemQty}', style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
+                ]),
+                onTap: () => _showDetails(item),
+              ));
+            },
+          );
+        })),
       ]);
+
+  /// 同編號多規格：一個品項一張卡，規格一列一列排在下面，點哪個規格就開哪一筆。
+  Widget _specGroupCard(SpecGroup group) {
+    final labels = group.labels;
+    final location = group.items.map((item) => item.location).firstWhere((value) => value.isNotEmpty, orElse: () => '');
+    return Card(
+      margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+      child: Column(mainAxisSize: MainAxisSize.min, children: [
+        ListTile(
+          title: Text(group.name, maxLines: 2, overflow: TextOverflow.ellipsis),
+          subtitle: Text('${group.code} · ${group.items.length} 個規格${location.isEmpty ? '' : ' · $location'}'),
+          trailing: Column(mainAxisAlignment: MainAxisAlignment.center, crossAxisAlignment: CrossAxisAlignment.end, children: [
+            const Text('庫存合計', style: TextStyle(fontSize: 11, color: Colors.black54)),
+            Text('${group.totalQty}', style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
+          ]),
+          onTap: () => _showDetails(group.bare),
+        ),
+        const Divider(height: 1),
+        for (var index = 0; index < group.items.length; index++)
+          ListTile(
+            dense: true,
+            title: Text('規格：${labels[index]}', maxLines: 1, overflow: TextOverflow.ellipsis),
+            subtitle: Text('${group.items[index].code}${group.items[index].location.isEmpty ? '' : ' · ${group.items[index].location}'}'),
+            trailing: Text('${group.items[index].systemQty}', style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600)),
+            onTap: () => _showDetails(group.items[index]),
+          ),
+      ]),
+    );
+  }
 
   Widget _noticeCard() => Card(
         color: const Color(0xFFE9F1EF),
