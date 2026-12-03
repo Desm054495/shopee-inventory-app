@@ -60,6 +60,7 @@ class StockItem {
     this.model = '',
     this.keywords = '',
     this.brandName = '',
+    this.stockZone = '',
     this.location = '',
     this.systemQty = 0,
     this.cost = 0,
@@ -76,6 +77,8 @@ class StockItem {
     this.buyPriceCheckedAt = 0,
     this.photos = const [],
     this.priceHistory = const [],
+    this.lastCountedQty = -1,
+    this.lastCountedAt = 0,
     this.id = '',
   });
 
@@ -84,6 +87,7 @@ class StockItem {
   String model;
   String keywords;
   String brandName;
+  String stockZone;
   String location;
   int systemQty;
   double cost;
@@ -102,6 +106,8 @@ class StockItem {
 
   /// 價格變更歷史：新的一筆在最前面，最多 50 筆
   List<Map<String, dynamic>> priceHistory;
+  int lastCountedQty;
+  int lastCountedAt;
   String id;
 
   factory StockItem.fromMap(Map<String, dynamic> map) => StockItem(
@@ -110,6 +116,7 @@ class StockItem {
         model: '${map['model'] ?? ''}',
         keywords: '${map['keywords'] ?? ''}',
         brandName: '${map['brand'] ?? ''}',
+        stockZone: '${map['stockZone'] ?? ''}',
         location: '${map['location'] ?? ''}',
         systemQty: _int(map['systemQty']),
         cost: _double(map['cost']),
@@ -126,32 +133,41 @@ class StockItem {
         buyPriceCheckedAt: _int(map['buyPriceCheckedAt']),
         photos: _stringList(map['photos']),
         priceHistory: _historyList(map['priceHistory']),
+        lastCountedQty: map['lastCountedQty'] == null ? -1 : _int(map['lastCountedQty']),
+        lastCountedAt: _int(map['lastCountedAt']),
         id: '${map['id'] ?? ''}',
       );
 
-  /// 雲端手機介面回的 20 欄：[0]編號 … [15]購買網址 [16]通路價 [17]比價狀態 [18]比價時間 [19]照片
+  /// 雲端手機介面的 24 欄（跟盤點台後端一致）：
+  /// [0]編號 [1]品名 [2]型號 [3]關鍵詞 [4]廠牌 [5]庫存區 [6]庫位 [7]系統庫存
+  /// [8]成本 [9]售價 [10]最低售價 [11]蝦皮 [12]露天 [13]狀態 [14]條碼 [15]備註
+  /// [16]購買網址 [17]通路價 [18]比價狀態 [19]比價時間 [20]照片 [21]價格紀錄
+  /// [22]上次盤點數量 [23]上次盤點時間
   factory StockItem.fromRow(List<Object?> row) => StockItem(
         code: _cell(row, 0).trim(),
         name: _cell(row, 1),
         model: _cell(row, 2),
         keywords: _cell(row, 3),
         brandName: _cell(row, 4),
-        location: _cell(row, 5),
-        systemQty: _int(_cell(row, 6)),
-        cost: _double(_cell(row, 7)),
-        price: _double(_cell(row, 8)),
-        minPrice: _double(_cell(row, 9)),
-        shopeeListed: _bool(_cell(row, 10)),
-        rutenListed: _bool(_cell(row, 11)),
-        status: _cell(row, 12).isEmpty ? '正常' : _cell(row, 12),
-        barcodes: _splitCell(_cell(row, 13)),
-        note: _cell(row, 14),
-        buyUrl: _cell(row, 15),
-        buyPrice: _double(_cell(row, 16)),
-        buyPriceStatus: _cell(row, 17).isEmpty ? '未比價' : _cell(row, 17),
-        buyPriceCheckedAt: _int(_cell(row, 18)),
-        photos: _splitCell(_cell(row, 19)),
-        priceHistory: _historyList(_cell(row, 20)),
+        stockZone: _cell(row, 5),
+        location: _cell(row, 6),
+        systemQty: _int(_cell(row, 7)),
+        cost: _double(_cell(row, 8)),
+        price: _double(_cell(row, 9)),
+        minPrice: _double(_cell(row, 10)),
+        shopeeListed: _bool(_cell(row, 11)),
+        rutenListed: _bool(_cell(row, 12)),
+        status: _cell(row, 13).isEmpty ? '正常' : _cell(row, 13),
+        barcodes: _splitCell(_cell(row, 14)),
+        note: _cell(row, 15),
+        buyUrl: _cell(row, 16),
+        buyPrice: _double(_cell(row, 17)),
+        buyPriceStatus: _cell(row, 18).isEmpty ? '未比價' : _cell(row, 18),
+        buyPriceCheckedAt: _int(_cell(row, 19)),
+        photos: _splitCell(_cell(row, 20)),
+        priceHistory: _historyList(_cell(row, 21)),
+        lastCountedQty: _cell(row, 22).isEmpty ? -1 : _int(_cell(row, 22)),
+        lastCountedAt: _int(_cell(row, 23)),
       );
 
   Map<String, dynamic> toJson() => {
@@ -160,6 +176,7 @@ class StockItem {
         'model': model,
         'keywords': keywords,
         'brand': brandName,
+        'stockZone': stockZone,
         'location': location,
         'systemQty': systemQty,
         'cost': cost,
@@ -176,6 +193,8 @@ class StockItem {
         'buyPriceCheckedAt': buyPriceCheckedAt,
         'photos': photos,
         'priceHistory': priceHistory,
+        'lastCountedQty': lastCountedQty,
+        'lastCountedAt': lastCountedAt,
         'id': id,
       };
 
@@ -185,6 +204,7 @@ class StockItem {
         model,
         keywords,
         brandName,
+        stockZone,
         location,
         systemQty,
         cost,
@@ -201,6 +221,8 @@ class StockItem {
         buyPriceCheckedAt,
         photos.join('|'),
         priceHistory.isEmpty ? '' : jsonEncode(priceHistory),
+        lastCountedQty,
+        lastCountedAt,
       ];
 
   String get priceText => price == 0 ? '未填' : price.toStringAsFixed(price % 1 == 0 ? 0 : 2);
