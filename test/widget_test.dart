@@ -30,4 +30,32 @@ void main() {
     expect(item.photos.single, 'https://cdn.example.com/a.jpg');
     expect(item.price, 45);
   });
+
+  test('同一個編號的多個規格收成同一個品項', () {
+    final items = [
+      StockItem(code: 'TAOHAD2859', name: '摺疊泡澡桶', model: '太空兔'),
+      StockItem(code: 'TAOHAD2859-2', name: '摺疊泡澡桶', model: '蒸氣灰'),
+      StockItem(code: 'TAOHAD2859-3', name: '摺疊泡澡桶', model: '粉紅熊'),
+      StockItem(code: 'NEW-20261202-01', name: '新品一'),
+      StockItem(code: 'NEW-20261202-02', name: '新品二'),
+    ];
+    final groups = groupSpecs(items);
+    expect(groups.length, 3);
+    expect(groups.first.code, 'TAOHAD2859');
+    expect(groups.first.items.length, 3);
+    expect(groups.first.name, '摺疊泡澡桶');
+    expect(groups.first.labels, ['太空兔', '蒸氣灰', '粉紅熊']);
+    expect(groups[1].items.length, 1);
+    expect(groups[2].items.length, 1);
+  });
+
+  test('同規格重複兩列標第 2 筆', () {
+    final items = [
+      StockItem(code: 'TAOHAD2861', name: '摺疊泡澡桶', model: '粉紅熊'),
+      StockItem(code: 'TAOHAD2861-2', name: '摺疊泡澡桶', model: '粉紅熊'),
+      StockItem(code: 'TAOHAD2861-3', name: '摺疊泡澡桶', model: '太空兔'),
+    ];
+    final group = groupSpecs(items).single;
+    expect(group.labels, ['粉紅熊', '粉紅熊（同規格第 2 筆）', '太空兔']);
+  });
 }
