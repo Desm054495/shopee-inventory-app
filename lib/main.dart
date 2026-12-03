@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 import 'package:image_picker/image_picker.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
@@ -15,6 +16,10 @@ const String pluginDir = '5c835331cc7f8de0ff031679';
 const String memberId = '6a863eb1024ce0476d61dc';
 const String mobileToken = 'cubelv-shunsyuan-2026';
 final Uri mobileUri = Uri.parse('$apiBase/webhook/$memberId/$pluginDir/mobile');
+
+/// 價格截圖自動上傳：走 Apps Script 佇列，盤點台再拉回來讀價
+const String shotGasUrl = 'https://script.google.com/macros/s/AKfycbyZrNQfZbGXs9Svr5svnG6TznRR4OQPV4vJ5u5LAD_dXYvk-8x-NlUsdnWmfUxGNtbGyg/exec';
+const String shotGasSecret = 'cubelv-shunsyuan-2026';
 
 void main() => runApp(const ShopeeInventoryApp());
 
@@ -293,6 +298,9 @@ class _InventoryHomeState extends State<InventoryHome> {
   bool busy = false;
   bool ready = false;
   int _currentTab = 0;
+  static const MethodChannel shotChannel = MethodChannel('cubelv/shots');
+  bool shotEnabled = false;
+  String shotStatus = '';
 
   @override
   void initState() {
@@ -322,6 +330,16 @@ class _InventoryHomeState extends State<InventoryHome> {
             .map((row) => StockItem.fromMap(Map<String, dynamic>.from(row)))
             .where((item) => item.code.isNotEmpty)
             .toList();
+    final shotsOn = prefs.getBool('shot_enabled') ?? false;
+    if (shotsOn) {
+      try {
+        await shotChannel.invokeMethod<String>('start', {
+          'url': shotGasUrl,
+          'secret': shotGasSecret,
+          'operator': prefs.getString('shot_operator') ?? '',
+        });
+      } catch (_) {}
+    }
     if (!mounted) return;
     setState(() {
       items = decoded;
@@ -329,6 +347,7 @@ class _InventoryHomeState extends State<InventoryHome> {
       sourceName = prefs.getString('master_source') ?? (decoded.isEmpty ? '尚未下載' : 'CubeLV');
       loadedAt = prefs.getInt('master_loaded_at');
       ready = decoded.isNotEmpty;
+      shotEnabled = shotsOn;
       notice = ready ? '已載入手機保存的 ${decoded.length.toLocaleString()} 筆商品；可離線查詢。' : '請先下載最新資料，下載完成後即可使用掃碼與建檔功能。';
     });
   }
@@ -626,6 +645,73 @@ class _InventoryHomeState extends State<InventoryHome> {
     return '$sourceName · ${items.length.toLocaleString()} 筆 · $time';
   }
 
+  Future<void> _shotSettings() async {
+    final prefs = await SharedPreferences.getInstance();
+    final operatorController = TextEditingController(text: prefs.getString('shot_operator') ?? '');
+    var enabled = prefs.getBool('shot_enabled') ?? false;
+    var status = shotStatus;
+    try {
+      final value = await shotChannel.invokeMethod<String>('status');
+      if (value != null && value.isNotEmpty) status = value;
+    } catch (_) {}
+    if (!mounted) return;
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      builder: (sheetContext) => StatefulBuilder(
+        builder: (sheetContext, setSheet) => Padding(
+          padding: EdgeInsets.fromLTRB(18, 20, 18, MediaQuery.of(sheetContext).viewInsets.bottom + 20),
+          child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+            const Text('價格截圖自動上傳', style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
+            const SizedBox(height: 8),
+            const Text('打開後，在蝦皮、淘寶截圖就會自動傳回盤點台的「價格截圖」區，掛在剛點開的那筆商品並讀價。App 可以放到背景，但不要關掉。'),
+            const SizedBox(height: 14),
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('自動上傳截圖'),
+              subtitle: Text(status.isEmpty ? '尚未啟動' : status),
+              value: enabled,
+              onChanged: (value) async {
+                final preferences = await SharedPreferences.getInstance();
+                if (value) {
+                  final result = await shotChannel.invokeMethod<String>('start', {
+                    'url': shotGasUrl,
+                    'secret': shotGasSecret,
+                    'operator': operatorController.text.trim(),
+                  });
+                  await preferences.setBool('shot_enabled', true);
+                  await preferences.setString('shot_operator', operatorController.text.trim());
+                  setSheet(() {
+                    enabled = true;
+                    status = result == 'permission' ? '請允許讀取照片，允許後會自動啟動' : '已啟動，等新截圖';
+                  });
+                  if (mounted) setState(() => shotEnabled = true);
+                } else {
+                  await shotChannel.invokeMethod<String>('stop');
+                  await preferences.setBool('shot_enabled', false);
+                  setSheet(() {
+                    enabled = false;
+                    status = '已停止';
+                  });
+                  if (mounted) setState(() => shotEnabled = false);
+                }
+              },
+            ),
+            const SizedBox(height: 6),
+            TextField(
+              controller: operatorController,
+              decoration: const InputDecoration(labelText: '操作人員（盤點紀錄會顯示）', border: OutlineInputBorder()),
+            ),
+            const SizedBox(height: 10),
+            const Text('提示：只會上傳檔名含 Screenshot 或截圖的相簿新照片，不會傳其他照片。', style: TextStyle(fontSize: 12, color: Colors.black54)),
+          ]),
+        ),
+      ),
+    );
+    operatorController.dispose();
+  }
+
   @override
   Widget build(BuildContext context) {
     if (!ready) return _setupPage();
@@ -636,6 +722,12 @@ class _InventoryHomeState extends State<InventoryHome> {
           Text(_loadedText, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 11, color: Colors.black54)),
         ]),
         actions: [
+          IconButton(
+            key: const ValueKey('shot-settings-button'),
+            onPressed: _shotSettings,
+            icon: Icon(shotEnabled ? Icons.photo_camera_back : Icons.photo_camera_back_outlined),
+            tooltip: '價格截圖自動上傳',
+          ),
           IconButton(
             key: const ValueKey('upload-button'),
             onPressed: busy ? null : _openPriceAudit,
