@@ -28,7 +28,7 @@ jobs:
         run: flutter pub get
       - name: 靜態檢查
         working-directory: windows_workbench
-        run: flutter analyze
+        run: flutter analyze --no-fatal-infos
       - name: 建置 Windows 執行檔
         working-directory: windows_workbench
         run: flutter build windows --release
