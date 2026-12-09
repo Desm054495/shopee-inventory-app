@@ -1,0 +1,21 @@
+name: windows_product_workbench
+description: "授權人員使用的獨立 Windows 商品作業台"
+publish_to: none
+version: 0.1.0+1
+environment:
+  sdk: ^3.13.5
+dependencies:
+  flutter:
+    sdk: flutter
+  csv: ^6.0.0
+  crypto: ^3.0.6
+  file_picker: ^8.1.7
+  flutter_secure_storage: ^9.2.4
+  shared_preferences: ^2.5.3
+  image: ^4.3.0
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+flutter:
+  uses-material-design: true

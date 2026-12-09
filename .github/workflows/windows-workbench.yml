@@ -1,0 +1,36 @@
+name: Windows 商品作業台
+on:
+  push:
+    branches: [cubelv-cli-windows-product-workbench]
+    paths:
+      - 'windows_workbench/**'
+      - '.github/workflows/windows-workbench.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - name: 建立 Windows 原生執行器
+        working-directory: windows_workbench
+        run: flutter create --platforms=windows --project-name windows_product_workbench .
+      - name: 取得套件
+        working-directory: windows_workbench
+        run: flutter pub get
+      - name: 靜態檢查
+        working-directory: windows_workbench
+        run: flutter analyze
+      - name: 建置 Windows 安裝用程式
+        working-directory: windows_workbench
+        run: flutter build windows --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-product-workbench
+          path: windows_workbench/build/windows/x64/runner/Release/
+          if-no-files-found: error
+          retention-days: 14
