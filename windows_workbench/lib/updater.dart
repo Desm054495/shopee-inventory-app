@@ -125,8 +125,9 @@ class WorkbenchUpdater {
       var received = 0;
       try {
         await for (final chunk in response) {
-          received += (chunk as List<int>).length;
-          sink.add(chunk as List<int>);
+          final bytes = chunk;
+          received += bytes.length;
+          sink.add(bytes);
           onProgress?.call(received, total);
         }
       } finally {
