@@ -1,5 +1,5 @@
 #define MyAppName "Windows 商品作業台"
-#define MyAppVersion "0.3.0"
+#define MyAppVersion "0.3.1"
 #define MyAppExeName "windows_product_workbench.exe"
 
 [Setup]
@@ -11,7 +11,7 @@ DefaultDirName={localappdata}\Programs\Windows 商品作業台
 DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes
 OutputDir=..\dist
-OutputBaseFilename=Windows商品作業台-Setup
+OutputBaseFilename=Windows-Workbench-Setup
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern

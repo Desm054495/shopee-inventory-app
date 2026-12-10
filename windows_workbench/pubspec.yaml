@@ -1,7 +1,7 @@
 name: windows_product_workbench
 description: "授權人員使用的獨立 Windows 商品作業台"
 publish_to: none
-version: 0.3.0+1
+version: 0.3.1+1
 environment:
   sdk: ^3.13.5
 dependencies:
