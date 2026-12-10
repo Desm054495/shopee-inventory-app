@@ -1,7 +1,7 @@
 name: Windows 商品作業台
 on:
   push:
-    branches: [cubelv-cli-windows-product-workbench]
+    branches: [cubelv-cli-windows-product-workbench, cubelv-cli-windows-installable]
     paths:
       - 'windows_workbench/**'
       - '.github/workflows/windows-workbench.yml'
@@ -20,6 +20,9 @@ jobs:
       - name: 安裝 Flutter 安裝流程需要的解壓工具
         shell: pwsh
         run: choco install unzip -y --no-progress
+      - name: 安裝 Windows 安裝包編譯器
+        shell: pwsh
+        run: choco install innosetup -y --no-progress
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
@@ -32,12 +35,32 @@ jobs:
       - name: 靜態檢查
         working-directory: windows_workbench
         run: flutter analyze --no-fatal-infos
+      - name: 執行測試
+        working-directory: windows_workbench
+        run: flutter test
       - name: 建置 Windows 執行檔
         working-directory: windows_workbench
         run: flutter build windows --release
+      - name: 下載官方 Visual C++ 執行階段
+        shell: pwsh
+        run: Invoke-WebRequest -Uri 'https://aka.ms/vs/17/release/vc_redist.x64.exe' -OutFile 'windows_workbench/installer/vc_redist.x64.exe'
+      - name: 編譯 Windows 安裝程式
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path 'windows_workbench/dist' | Out-Null
+          $compiler = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6/ISCC.exe'
+          if (-not (Test-Path $compiler)) { throw "找不到 Inno Setup 編譯器：$compiler" }
+          & $compiler 'windows_workbench/installer/windows-workbench.iss'
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup 編譯失敗，代碼：$LASTEXITCODE" }
       - uses: actions/upload-artifact@v4
         with:
-          name: windows-product-workbench
+          name: windows-product-workbench-installer
+          path: windows_workbench/dist/Windows商品作業台-Setup.exe
+          if-no-files-found: error
+          retention-days: 14
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-product-workbench-portable
           path: windows_workbench/build/windows/x64/runner/Release/
           if-no-files-found: error
           retention-days: 14
