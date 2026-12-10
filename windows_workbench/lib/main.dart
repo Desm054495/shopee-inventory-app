@@ -1,9 +1,7 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'dart:math';
-import 'dart:typed_data';
 
-import 'package:crypto/crypto.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -33,48 +31,42 @@ class WorkbenchApp extends StatelessWidget {
       );
 }
 
-class LocalAccounts {
-  static const _key = 'workbench_accounts_v1';
+class WorkbenchAuth {
+  static const endpoint = 'https://app-api.cubelv.com/webhook/6a863eb1024ce0476d61dc/5c835331cc7f8de0ff031679/workbench.auth';
+  static const tokenKey = 'workbench_central_session_v1';
 
-  static Future<Map<String, dynamic>> read() async {
-    final raw = await _secureStorage.read(key: _key);
-    if (raw == null) return {};
+  static Future<Map<String, dynamic>> request(Map<String, dynamic> body) async {
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 15);
     try {
-      return Map<String, dynamic>.from(jsonDecode(raw) as Map);
-    } catch (_) {
-      return {};
+      final request = await client.postUrl(Uri.parse(endpoint));
+      request.headers.contentType = ContentType.json;
+      request.write(jsonEncode(body));
+      final response = await request.close().timeout(const Duration(seconds: 25));
+      final raw = await response.transform(utf8.decoder).join();
+      final result = Map<String, dynamic>.from(jsonDecode(raw) as Map);
+      if (response.statusCode >= 500) throw Exception('中央登入服務暫時無法使用，請稍後再試。');
+      return result;
+    } finally {
+      client.close(force: true);
     }
   }
 
-  static Future<void> write(Map<String, dynamic> users) =>
-      _secureStorage.write(key: _key, value: jsonEncode(users));
+  static Future<String?> token() => _secureStorage.read(key: tokenKey);
+  static Future<void> saveToken(String token) => _secureStorage.write(key: tokenKey, value: token);
+  static Future<void> clearToken() => _secureStorage.delete(key: tokenKey);
 
-  static Uint8List _derive(String password, List<int> salt) {
-    final key = utf8.encode(password);
-    var u = Hmac(sha256, key).convert([...salt, 0, 0, 0, 1]).bytes;
-    final output = List<int>.from(u);
-    for (var round = 1; round < 18000; round++) {
-      u = Hmac(sha256, key).convert(u).bytes;
-      for (var i = 0; i < output.length; i++) {
-        output[i] ^= u[i];
-      }
-    }
-    return Uint8List.fromList(output);
+  static Future<Map<String, dynamic>> session([String? existing]) async {
+    final value = existing ?? await token();
+    if (value == null || value.isEmpty) return {'ok': false};
+    return request({'action': 'session', 'token': value});
   }
 
-  static Map<String, String> hash(String password) {
-    final random = Random.secure();
-    final salt = List<int>.generate(16, (_) => random.nextInt(256));
-    return {'salt': base64Encode(salt), 'hash': base64Encode(_derive(password, salt))};
-  }
-
-  static bool verify(String password, Map user) {
-    try {
-      final actual = _derive(password, base64Decode('${user['salt']}'));
-      return base64Encode(actual) == user['hash'];
-    } catch (_) {
-      return false;
+  static Future<void> logout() async {
+    final value = await token();
+    if (value != null && value.isNotEmpty) {
+      try { await request({'action': 'logout', 'token': value}); } catch (_) {}
     }
+    await clearToken();
   }
 }
 
@@ -87,9 +79,9 @@ class Gate extends StatefulWidget {
 class _GateState extends State<Gate> {
   final accountController = TextEditingController();
   final passwordController = TextEditingController();
-  final nameController = TextEditingController();
-  Map<String, dynamic> users = {};
+  final activationController = TextEditingController();
   bool loading = true;
+  bool activating = false;
   String error = '';
 
   @override
@@ -99,46 +91,64 @@ class _GateState extends State<Gate> {
   }
 
   Future<void> _load() async {
-    users = await LocalAccounts.read();
+    final token = await WorkbenchAuth.token();
+    if (token != null && token.isNotEmpty) {
+      try {
+        final result = await WorkbenchAuth.session(token);
+        if (result['ok'] == true && result['user'] is Map) {
+          _open(Map<String, dynamic>.from(result['user'] as Map));
+          return;
+        }
+      } catch (_) {
+        // 連線暫時失敗時保留安全儲存區中的登入憑證，使用者仍可稍後重試。
+      }
+      if (!mounted) return;
+      setState(() => loading = false);
+      return;
+    }
     if (mounted) setState(() => loading = false);
   }
 
   Future<void> _submit() async {
-    final id = accountController.text.trim().toLowerCase();
-    final password = passwordController.text;
-    if (users.isEmpty) {
-      if (id.isEmpty || nameController.text.trim().isEmpty || password.length < 10) {
-        setState(() => error = '首次設定管理員，請填帳號、姓名，並使用至少 10 字元密碼。');
+    setState(() { loading = true; error = ''; });
+    try {
+      final username = accountController.text.trim().toLowerCase();
+      final result = activating
+          ? await WorkbenchAuth.request({
+              'action': 'activate', 'username': username,
+              'code': activationController.text.trim(), 'password': passwordController.text,
+            })
+          : await WorkbenchAuth.request({
+              'action': 'login', 'username': username, 'password': passwordController.text,
+            });
+      if (result['ok'] != true) {
+        setState(() { error = '${result['error'] ?? (activating ? '啟用失敗，請確認帳號與設定碼。' : '帳號或密碼不正確，或帳號已停用。')}'; loading = false; });
         return;
       }
-      users[id] = {
-        'name': nameController.text.trim(),
-        'role': 'admin',
-        'enabled': true,
-        ...LocalAccounts.hash(password),
-      };
-      await LocalAccounts.write(users);
-      _open(id);
-      return;
+      if (activating) {
+        setState(() { activating = false; passwordController.clear(); activationController.clear(); error = '密碼已設定，請登入。'; loading = false; });
+        return;
+      }
+      final token = '${result['token'] ?? ''}';
+      final user = Map<String, dynamic>.from(result['user'] as Map);
+      if (token.isEmpty) throw Exception('登入服務沒有回傳登入憑證。');
+      await WorkbenchAuth.saveToken(token);
+      _open(user);
+    } catch (e) {
+      if (mounted) setState(() { error = e.toString().replaceFirst('Exception: ', ''); loading = false; });
     }
-    final record = users[id];
-    if (record is! Map || record['enabled'] != true || !LocalAccounts.verify(password, record)) {
-      setState(() => error = '帳號或密碼不正確，或帳號已停用。');
-      return;
-    }
-    _open(id);
   }
 
-  void _open(String id) {
+  void _open(Map<String, dynamic> user) {
+    final account = <String, dynamic>{'name': user['displayName'] ?? user['username'] ?? '', 'role': 'staff', 'enabled': true};
     Navigator.of(context).pushReplacement(MaterialPageRoute(
-      builder: (_) => Home(accountId: id, account: Map<String, dynamic>.from(users[id] as Map)),
+      builder: (_) => Home(accountId: '${user['username'] ?? ''}', account: account),
     ));
   }
 
   @override
   Widget build(BuildContext context) {
     if (loading) return const Scaffold(body: Center(child: CircularProgressIndicator()));
-    final firstRun = users.isEmpty;
     return Scaffold(
       body: Center(
         child: ConstrainedBox(
@@ -149,27 +159,23 @@ class _GateState extends State<Gate> {
               child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
                 const Icon(Icons.inventory_2_outlined, size: 48, color: brand),
                 const SizedBox(height: 12),
-                Text(firstRun ? '建立本機管理員' : '登入商品作業台', textAlign: TextAlign.center,
-                    style: Theme.of(context).textTheme.headlineSmall),
+                Text(activating ? '設定員工帳號' : '登入商品作業台', textAlign: TextAlign.center, style: Theme.of(context).textTheme.headlineSmall),
                 const SizedBox(height: 8),
-                const Text('獨立 Windows 桌面程式 · 帳號資料保存在此 Windows 使用者的安全儲存區', textAlign: TextAlign.center),
+                const Text('由公司管理者授權；此程式不會在每台電腦建立本機帳號。', textAlign: TextAlign.center),
                 const SizedBox(height: 24),
-                if (firstRun) ...[
-                  TextField(controller: nameController, decoration: const InputDecoration(labelText: '管理員姓名', border: OutlineInputBorder())),
+                TextField(controller: accountController, enabled: !loading, decoration: const InputDecoration(labelText: '帳號（Email）', border: OutlineInputBorder())),
+                if (activating) ...[
                   const SizedBox(height: 12),
+                  TextField(controller: activationController, enabled: !loading, decoration: const InputDecoration(labelText: '一次性設定碼', border: OutlineInputBorder())),
                 ],
-                TextField(controller: accountController, decoration: const InputDecoration(labelText: '帳號（Email）', border: OutlineInputBorder())),
                 const SizedBox(height: 12),
-                TextField(controller: passwordController, obscureText: true,
-                    decoration: const InputDecoration(labelText: '密碼', border: OutlineInputBorder()), onSubmitted: (_) => _submit()),
-                if (error.isNotEmpty) Padding(padding: const EdgeInsets.only(top: 12), child: Text(error, style: const TextStyle(color: Colors.red))),
+                TextField(controller: passwordController, enabled: !loading, obscureText: true,
+                    decoration: InputDecoration(labelText: activating ? '自行設定密碼（至少 10 字元）' : '密碼', border: const OutlineInputBorder()), onSubmitted: (_) => _submit()),
+                if (error.isNotEmpty) Padding(padding: const EdgeInsets.only(top: 12), child: Text(error, style: TextStyle(color: error == '密碼已設定，請登入。' ? brand : Colors.red))),
                 const SizedBox(height: 18),
-                FilledButton(onPressed: _submit, child: Text(firstRun ? '建立管理員並登入' : '登入')),
-                if (firstRun) const Padding(
-                  padding: EdgeInsets.only(top: 12),
-                  child: Text('僅供本機試用：首次啟動者會成為本機管理員；尚未連接中央授權服務。',
-                      style: TextStyle(fontSize: 12, color: Colors.deepOrange), textAlign: TextAlign.center),
-                ),
+                FilledButton(onPressed: loading ? null : _submit, child: Text(loading ? '連線中…' : activating ? '設定密碼' : '登入')),
+                TextButton(onPressed: loading ? null : () => setState(() { activating = !activating; error = ''; }),
+                    child: Text(activating ? '返回登入' : '第一次使用？輸入管理者提供的設定碼')),
               ]),
             ),
           ),
@@ -193,6 +199,8 @@ class _HomeState extends State<Home> {
   List<Product> products = [];
   final selected = <String>{};
   final search = TextEditingController();
+  Timer? _sessionTimer;
+  bool _sessionCheckRunning = false;
   String get _productKey => 'workbench_products_v1_${widget.accountId}';
   String get _auditKey => 'workbench_audit_v1_${widget.accountId}';
 
@@ -200,6 +208,30 @@ class _HomeState extends State<Home> {
   void initState() {
     super.initState();
     _loadLocal();
+    _sessionTimer = Timer.periodic(const Duration(minutes: 1), (_) => _checkCentralSession());
+  }
+
+  @override
+  void dispose() {
+    _sessionTimer?.cancel();
+    search.dispose();
+    super.dispose();
+  }
+
+  Future<void> _checkCentralSession() async {
+    if (_sessionCheckRunning || !mounted) return;
+    _sessionCheckRunning = true;
+    try {
+      final result = await WorkbenchAuth.session();
+      if (result['ok'] != true && mounted) {
+        await WorkbenchAuth.clearToken();
+        Navigator.of(context).pushAndRemoveUntil(MaterialPageRoute(builder: (_) => const Gate()), (_) => false);
+      }
+    } catch (_) {
+      // 暫時斷線時不清除憑證；下一分鐘再檢查，服務恢復後仍可繼續使用。
+    } finally {
+      _sessionCheckRunning = false;
+    }
   }
 
   Future<void> _loadLocal() async {
@@ -248,7 +280,7 @@ class _HomeState extends State<Home> {
       });
       await _save();
       await _audit('匯入 CSV', '${imported.length} 筆商品');
-      _message('已匯入 ${imported.length} 筆商品；目前保存在此 Windows 使用者的資料區。');
+      _message('已匯入 ${imported.length} 筆商品；目前保存在這台電腦。');
     } catch (error) {
       _message('匯入失敗：$error');
     }
@@ -412,61 +444,6 @@ class _HomeState extends State<Home> {
     _message('已選取 ${result.files.length} 張照片。去背與平台尺寸服務尚未接通，原圖未變更。');
   }
 
-  Future<void> _accounts() async {
-    final users = await LocalAccounts.read();
-    final email = TextEditingController();
-    final displayName = TextEditingController();
-    final password = TextEditingController();
-    await showDialog<void>(
-      context: context,
-      builder: (dialogContext) => StatefulBuilder(builder: (context, updateDialog) => AlertDialog(
-        title: const Text('本機帳號管理'),
-        content: SizedBox(width: 540, child: SingleChildScrollView(child: Column(mainAxisSize: MainAxisSize.min, children: [
-          ...users.entries.map((entry) => ListTile(
-            title: Text('${entry.value['name']} · ${entry.key}'),
-            subtitle: Text('${entry.value['role'] == 'admin' ? '管理員' : '操作人員'} · ${entry.value['enabled'] == true ? '啟用' : '已停用'}'),
-            trailing: entry.key == widget.accountId
-                ? const Text('目前登入')
-                : IconButton(
-                    icon: Icon(entry.value['enabled'] == true ? Icons.block : Icons.check_circle_outline),
-                    tooltip: entry.value['enabled'] == true ? '停用' : '重新啟用',
-                    onPressed: () async {
-                      entry.value['enabled'] = entry.value['enabled'] != true;
-                      await LocalAccounts.write(users);
-                      await _audit('變更本機帳號狀態', '${entry.key} · ${entry.value['enabled'] == true ? '啟用' : '停用'}');
-                      updateDialog(() {});
-                    },
-                  ),
-          )),
-          const Divider(),
-          TextField(controller: email, decoration: const InputDecoration(labelText: '新增帳號 Email')),
-          TextField(controller: displayName, decoration: const InputDecoration(labelText: '姓名')),
-          TextField(controller: password, obscureText: true, decoration: const InputDecoration(labelText: '初始密碼（至少 10 字元）')),
-        ]))),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(dialogContext), child: const Text('完成')),
-          FilledButton(
-            onPressed: () async {
-              final id = email.text.trim().toLowerCase();
-              if (id.isEmpty || displayName.text.trim().isEmpty || password.text.length < 10 || users.containsKey(id)) {
-                ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('請填妥資料、密碼至少 10 字元，且帳號不可重複。')));
-                return;
-              }
-              users[id] = {
-                'name': displayName.text.trim(), 'role': 'staff', 'enabled': true, ...LocalAccounts.hash(password.text),
-              };
-              await LocalAccounts.write(users);
-              await _audit('新增本機操作人員', id);
-              updateDialog(() {});
-              email.clear(); displayName.clear(); password.clear();
-            },
-            child: const Text('新增操作人員'),
-          ),
-        ],
-      )),
-    );
-  }
-
   @override
   Widget build(BuildContext context) {
     final pages = [_catalog(), _copyPage(), _shippingPage(), _photoPage(), _syncPage()];
@@ -488,14 +465,13 @@ class _HomeState extends State<Home> {
             NavigationRailDestination(icon: Icon(Icons.cloud_sync_outlined), label: Text('雲端同步')),
           ],
           trailing: Expanded(child: Column(mainAxisAlignment: MainAxisAlignment.end, children: [
-            if (widget.account['role'] == 'admin') IconButton(
-              tooltip: '帳號管理', onPressed: _accounts, icon: const Icon(Icons.manage_accounts_outlined),
-            ),
             IconButton(
               tooltip: '登出',
-              onPressed: () => Navigator.of(context).pushAndRemoveUntil(
-                MaterialPageRoute(builder: (_) => const Gate()), (_) => false,
-              ),
+              onPressed: () async {
+                await WorkbenchAuth.logout();
+                if (!mounted) return;
+                Navigator.of(context).pushAndRemoveUntil(MaterialPageRoute(builder: (_) => const Gate()), (_) => false);
+              },
               icon: const Icon(Icons.logout),
             ),
           ])),
@@ -528,7 +504,7 @@ class _HomeState extends State<Home> {
           OutlinedButton.icon(onPressed: _export, icon: const Icon(Icons.download), label: const Text('匯出 CSV')),
         ]),
         const SizedBox(height: 8),
-        Text('本機商品 ${products.length} 筆 · 勾選 ${selected.length} 筆批次修改'),
+        Text('此電腦商品 ${products.length} 筆 · 勾選 ${selected.length} 筆批次修改'),
         const SizedBox(height: 16),
         Row(children: [
           SizedBox(width: 360, child: TextField(
@@ -637,11 +613,11 @@ class _HomeState extends State<Home> {
           const SizedBox(height: 8),
           const Card(child: Padding(
             padding: EdgeInsets.all(20),
-            child: Text('尚未連接商品雲端 API。現行 API 使用手機共用通行碼，沒有授權人員個人登入、管理員停用或操作稽核端點；為避免把共用密鑰包進 EXE，雲端下載與上傳目前停用。'),
+            child: Text('中央員工登入已啟用。此版本的商品資料仍保存在各台電腦，登入與商品同步分開管理。手機端仍使用原有行動台資料介面。'),
           )),
           const SizedBox(height: 12),
           Text('本機草稿商品：${products.length} 筆'),
-          const Text('可先用 CSV 匯入／匯出測試資料；本機帳號不會同步到其他電腦。'),
+          const Text('可用 CSV 匯入／匯出商品；跨電腦共用商品資料尚未接通。'),
         ]),
       );
 }
