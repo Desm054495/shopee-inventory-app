@@ -122,14 +122,14 @@ class _GateState extends State<Gate> {
               'action': 'login', 'username': username, 'password': passwordController.text,
             });
       if (result['ok'] != true) {
-        setState(() { error = String(result['error'] ?? (activating ? '啟用失敗，請確認帳號與設定碼。' : '帳號或密碼不正確，或帳號已停用。')); loading = false; });
+        setState(() { error = '${result['error'] ?? (activating ? '啟用失敗，請確認帳號與設定碼。' : '帳號或密碼不正確，或帳號已停用。')}'; loading = false; });
         return;
       }
       if (activating) {
         setState(() { activating = false; passwordController.clear(); activationController.clear(); error = '密碼已設定，請登入。'; loading = false; });
         return;
       }
-      final token = String(result['token'] ?? '');
+      final token = '${result['token'] ?? ''}';
       final user = Map<String, dynamic>.from(result['user'] as Map);
       if (token.isEmpty) throw Exception('登入服務沒有回傳登入憑證。');
       await WorkbenchAuth.saveToken(token);
@@ -142,7 +142,7 @@ class _GateState extends State<Gate> {
   void _open(Map<String, dynamic> user) {
     final account = <String, dynamic>{'name': user['displayName'] ?? user['username'] ?? '', 'role': 'staff', 'enabled': true};
     Navigator.of(context).pushReplacement(MaterialPageRoute(
-      builder: (_) => Home(accountId: String(user['username'] ?? ''), account: account),
+      builder: (_) => Home(accountId: '${user['username'] ?? ''}', account: account),
     ));
   }
 
