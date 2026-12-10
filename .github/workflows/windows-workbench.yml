@@ -2,15 +2,11 @@ name: Windows 商品作業台
 on:
   push:
     branches: [cubelv-cli-windows-product-workbench, cubelv-cli-windows-installable]
-    paths:
-      - 'windows_workbench/**'
-      - '.github/workflows/windows-workbench.yml'
+    tags: ['workbench-v*']
   pull_request:
     paths:
       - 'windows_workbench/**'
       - '.github/workflows/windows-workbench.yml'
-  push:
-    tags: ['workbench-v*']
   workflow_dispatch:
 permissions:
   contents: write
