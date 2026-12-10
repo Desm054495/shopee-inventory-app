@@ -26,11 +26,11 @@ class WorkbenchUpdateInfo {
   final String htmlUrl;
   final List<WorkbenchAsset> assets;
 
-  /// 優先找安裝版 exe，找不到就找任何 exe，都沒有就拿第一個附件。
+  /// 優先找安裝版 exe（檔名 Windows-Workbench-Setup），找不到就找任何 exe，都沒有就拿第一個附件。
   WorkbenchAsset? get installer {
     for (final asset in assets) {
       final lower = asset.name.toLowerCase();
-      if (lower.endsWith('.exe') && asset.name.contains('商品作業台')) return asset;
+      if (lower.endsWith('.exe') && lower.contains('workbench')) return asset;
     }
     for (final asset in assets) {
       if (asset.name.toLowerCase().endsWith('.exe')) return asset;
@@ -41,13 +41,13 @@ class WorkbenchUpdateInfo {
 
 class WorkbenchUpdater {
   /// 目前版本：發新版時跟著改，CI 打 tag 用 workbench-v<這裡的版本>。
-  static const currentVersion = '0.3.0';
+  static const currentVersion = '0.3.1';
   static const releasesPage =
       'https://github.com/Desm054495/shopee-inventory-app/releases/latest';
   static const _api =
       'https://api.github.com/repos/Desm054495/shopee-inventory-app/releases/latest';
 
-  /// 從 tag 取出 X.Y.Z，例如 workbench-v0.3.0 -> 0.3.0。
+  /// 從 tag 取出 X.Y.Z，例如 workbench-v0.3.1 -> 0.3.1。
   static String normalize(String raw) {
     final match = RegExp(r'(\d+)\.(\d+)\.(\d+)').firstMatch(raw);
     if (match == null) return raw.trim();
