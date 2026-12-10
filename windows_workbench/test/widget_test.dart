@@ -1,5 +1,6 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:windows_product_workbench/product.dart';
+import 'package:windows_product_workbench/updater.dart';
 
 void main() {
   test('LF 與 Windows CRLF CSV 都能匯入並匯出繁體商品', () {
@@ -19,5 +20,27 @@ void main() {
     expect(rows, hasLength(2));
     expect(rows.first, contains('A-01 測試商品'));
     expect(rows.last, contains('未匹配'));
+  });
+
+  test('版本比大小：新版會大於目前版本', () {
+    expect(WorkbenchUpdater.normalize('workbench-v0.3.1'), '0.3.1');
+    expect(WorkbenchUpdater.compare('0.3.1', '0.3.0'), greaterThan(0));
+    expect(WorkbenchUpdater.compare('0.3.0', '0.3.0'), 0);
+    expect(WorkbenchUpdater.compare('0.2.9', '0.3.0'), lessThan(0));
+  });
+
+  test('安裝檔優先選 exe', () {
+    final info = WorkbenchUpdateInfo(
+      tag: 'workbench-v0.3.1',
+      version: '0.3.1',
+      name: 'v0.3.1',
+      notes: '',
+      htmlUrl: 'https://example.com',
+      assets: const [
+        WorkbenchAsset(name: 'checksums.txt', url: 'https://example.com/c', size: 10),
+        WorkbenchAsset(name: 'Windows商品作業台-Setup.exe', url: 'https://example.com/a.exe', size: 100),
+      ],
+    );
+    expect(info.installer?.name, 'Windows商品作業台-Setup.exe');
   });
 }
