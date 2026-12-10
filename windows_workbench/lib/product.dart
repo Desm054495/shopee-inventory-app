@@ -33,8 +33,9 @@ class Product {
 }
 
 List<Product> parseProductCsv(String content) {
-  final normalized = content.startsWith('﻿') ? content.substring(1) : content;
-  final rows = CsvToListConverter().convert(normalized);
+  var normalized = content.startsWith('﻿') ? content.substring(1) : content;
+  normalized = normalized.replaceAll('\r\n', '\n').replaceAll('\r', '\n');
+  final rows = CsvToListConverter(eol: '\n').convert(normalized);
   if (rows.isEmpty) throw const FormatException('檔案沒有資料列');
   final headers = rows.first.map((value) => '$value'.trim()).toList();
   final columns = <int, String>{};
@@ -75,4 +76,3 @@ List<String> findBarcodeMatches(String text, List<Product> products) {
 
 String encodeAuditEntry(DateTime at, String actor, String action, String detail) =>
     jsonEncode({'at': at.toIso8601String(), 'actor': actor, 'action': action, 'detail': detail});
-
