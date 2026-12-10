@@ -13,13 +13,92 @@ const _aliases = <String, String>{
 };
 
 class Product {
-  Product(this.values);
+  Product(this.values, {Map<String, dynamic>? remoteFields})
+      : remoteFields = remoteFields ?? <String, dynamic>{};
   final Map<String, String> values;
+  final Map<String, dynamic> remoteFields;
   String get code => values['商品編號'] ?? '';
   String get name => values['品名'] ?? '';
   String get display => name.isEmpty ? code : name;
   String get(String field) => values[field] ?? '';
   List<String> toCsvRow() => productCsvHeaders.map(get).toList();
+
+  factory Product.fromApi(Map<String, dynamic> item) {
+    String text(String key) => '${item[key] ?? ''}';
+    final barcodes = item['barcodes'] is List
+        ? (item['barcodes'] as List).map((value) => '$value').join('|')
+        : text('barcodes');
+    return Product({
+      '商品編號': text('code'),
+      '品名': text('name'),
+      '型號': text('model'),
+      '關鍵詞': text('keywords'),
+      '廠牌': text('brand'),
+      '庫存位置': text('location'),
+      '庫存數量': text('systemQty'),
+      '採購價': text('cost'),
+      '售價': text('price'),
+      '最低售價': text('minPrice'),
+      '條碼': barcodes,
+      '備註': text('note'),
+    }, remoteFields: Map<String, dynamic>.from(item));
+  }
+
+  Map<String, dynamic> toApi() {
+    final result = <String, dynamic>{'code': code.trim(), 'name': name.trim()};
+    String text(String field) => get(field).trim();
+    double number(String field) => double.tryParse(text(field)) ?? 0;
+    final textFields = <String, String>{
+      '型號': 'model',
+      '關鍵詞': 'keywords',
+      '廠牌': 'brand',
+      '庫存位置': 'location',
+      '備註': 'note',
+    };
+    for (final entry in textFields.entries) {
+      if (values.containsKey(entry.key) || remoteFields.containsKey(entry.value)) {
+        result[entry.value] = text(entry.key);
+      }
+    }
+    final numberFields = <String, String>{
+      '庫存數量': 'systemQty',
+      '採購價': 'cost',
+      '售價': 'price',
+      '最低售價': 'minPrice',
+    };
+    for (final entry in numberFields.entries) {
+      if (values.containsKey(entry.key) || remoteFields.containsKey(entry.value)) {
+        result[entry.value] = number(entry.key);
+      }
+    }
+    if (values.containsKey('條碼') || remoteFields.containsKey('barcodes')) {
+      result['barcodes'] = text('條碼').split(RegExp(r'[,，|、;；/\\s]+')).where((value) => value.isNotEmpty).toList();
+    }
+    return result;
+  }
+
+  Map<String, dynamic> editablePatch(String field, String value) {
+    switch (field) {
+      case '品名': return {'name': value.trim()};
+      case '型號': return {'model': value.trim()};
+      case '關鍵詞': return {'keywords': value.trim()};
+      case '廠牌': return {'brand': value.trim()};
+      case '庫存位置': return {'location': value.trim()};
+      case '庫存數量': return {'systemQty': double.tryParse(value.trim()) ?? 0};
+      case '採購價': return {'cost': double.tryParse(value.trim()) ?? 0};
+      case '售價': return {'price': double.tryParse(value.trim()) ?? 0};
+      case '最低售價': return {'minPrice': double.tryParse(value.trim()) ?? 0};
+      case '條碼': return {'barcodes': value.trim().split(RegExp(r'[,，|、;；/\\s]+')).where((one) => one.isNotEmpty).toList()};
+      case '備註': return {'note': value.trim()};
+      default: throw ArgumentError('不支援修改欄位：$field');
+    }
+  }
+
+  Product withPatch(String field, String value) {
+    final updated = Map<String, String>.from(values)..[field] = value.trim();
+    final remote = Map<String, dynamic>.from(remoteFields)..addAll(editablePatch(field, value));
+    return Product(updated, remoteFields: remote);
+  }
 
   factory Product.fromCsvRow(List<dynamic> row, Map<int, String> columns) {
     final values = <String, String>{};
@@ -31,6 +110,7 @@ class Product {
     return Product(values);
   }
 }
+
 
 List<Product> parseProductCsv(String content) {
   final normalized = content.startsWith('﻿') ? content.substring(1) : content;
