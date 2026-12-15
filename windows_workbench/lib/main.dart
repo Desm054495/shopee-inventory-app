@@ -420,7 +420,7 @@ class _HomeState extends State<Home> {
     final buyUrl = TextEditingController(text: item.buyUrl);
     final shopee = ValueNotifier<bool>(item.shopeeListed);
     final ruten = ValueNotifier<bool>(item.rutenListed);
-    final ok = await showDialog<bool>(
+    final ok = await showDialog<dynamic>(
       context: context,
       builder: (dialogContext) => StatefulBuilder(builder: (context, updateDialog) => AlertDialog(
         title: Text('編輯 ${item.code}'),
@@ -642,9 +642,20 @@ class _HomeState extends State<Home> {
           )),
         ])),
         actions: [
-          TextButton(onPressed: () => Navigator.pop(dialogContext, <String>{}), child: const Text('取消')),
+          TextButton(
+            onPressed: () {
+              Navigator.pop(dialogContext, <String>{});
+            },
+            child: const Text('取消'),
+          ),
           FilledButton(
-            onPressed: () => Navigator.pop(dialogContext, {for (final diff in diffs) if (diff.selected) diff.code.toUpperCase()}),
+            onPressed: () {
+              final codes = <String>{};
+              for (final diff in diffs) {
+                if (diff.selected) codes.add(diff.code.toUpperCase());
+              }
+              Navigator.pop(dialogContext, codes);
+            },
             child: const Text('上傳勾選的商品'),
           ),
         ],
