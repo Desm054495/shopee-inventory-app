@@ -10,12 +10,13 @@ import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'product.dart';
+import 'updater.dart';
 
 const brand = Color(0xFF246B5E);
 const _secureStorage = FlutterSecureStorage();
 
 /// Windows 作業台版本，發新版時一起改。
-const String appVersion = '0.3.0';
+const String appVersion = '0.3.2';
 
 /// 盤點台手機資料介面：Windows 用員工登入憑證走同一套，不用手機通行碼。
 const String apiBase = 'https://app-api.cubelv.com';
@@ -200,6 +201,9 @@ class _GateState extends State<Gate> {
                 FilledButton(onPressed: loading ? null : _submit, child: Text(loading ? '連線中…' : activating ? '設定密碼' : '登入')),
                 TextButton(onPressed: loading ? null : () => setState(() { activating = !activating; error = ''; }),
                     child: Text(activating ? '返回登入' : '第一次使用？輸入管理者提供的設定碼')),
+                const SizedBox(height: 8),
+                Text('版本 $appVersion · 登入後會自動檢查更新',
+                    textAlign: TextAlign.center, style: TextStyle(color: Colors.grey[600], fontSize: 12)),
               ]),
             ),
           ),
@@ -236,6 +240,12 @@ class _HomeState extends State<Home> {
   String cardsNotice = '';
   Timer? _sessionTimer;
   bool _sessionCheckRunning = false;
+  bool _checkingUpdate = false;
+  bool _downloading = false;
+  double _downloadProgress = 0;
+  WorkbenchUpdateInfo? _latest;
+  bool _updateAvailable = false;
+  String _updateMessage = '尚未檢查更新。';
 
   // 現場建檔表單
   final createBarcode = TextEditingController();
@@ -266,6 +276,7 @@ class _HomeState extends State<Home> {
     super.initState();
     _loadLocal();
     _sessionTimer = Timer.periodic(const Duration(minutes: 1), (_) => _checkCentralSession());
+    WidgetsBinding.instance.addPostFrameCallback((_) => _checkUpdate(silent: true));
   }
 
   @override
@@ -305,6 +316,102 @@ class _HomeState extends State<Home> {
     if (!mounted) return;
     setState(() => notice = text);
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text), duration: const Duration(seconds: 4)));
+  }
+
+  Future<void> _checkUpdate({bool silent = false}) async {
+    if (_checkingUpdate || !mounted) return;
+    setState(() { _checkingUpdate = true; if (!silent) _updateMessage = '正在檢查更新…'; });
+    try {
+      final latest = await WorkbenchUpdater.checkLatest();
+      final installer = latest.installer;
+      final hasNew = WorkbenchUpdater.compare(latest.version, WorkbenchUpdater.currentVersion) > 0 && installer != null;
+      if (!mounted) return;
+      setState(() {
+        _latest = latest;
+        _updateAvailable = hasNew;
+        _updateMessage = hasNew
+            ? '發現新版 ${latest.version}（目前 ${WorkbenchUpdater.currentVersion}），可一鍵下載安裝。'
+            : '目前已是最新版（${WorkbenchUpdater.currentVersion}，最新 ${latest.version}）。';
+      });
+      if (hasNew) _promptUpdate();
+      else if (!silent) _message('目前已是最新版。');
+    } catch (e) {
+      if (!mounted) return;
+      final msg = e.toString().replaceFirst('Exception: ', '');
+      setState(() => _updateMessage = '檢查更新失敗：$msg');
+      if (!silent) _message('檢查更新失敗：$msg');
+    } finally {
+      if (mounted) setState(() => _checkingUpdate = false);
+    }
+  }
+
+  Future<void> _promptUpdate() async {
+    final latest = _latest;
+    final installer = latest?.installer;
+    if (latest == null || installer == null) return;
+    final sizeText = installer.size > 0 ? '（約 ${(installer.size / 1024 / 1024).toStringAsFixed(1)} MB）' : '';
+    final notes = latest.notes.trim();
+    final shownNotes = notes.length > 1200 ? '${notes.substring(0, 1200)}…' : notes;
+    final action = await showDialog<String>(
+      context: context,
+      barrierDismissible: false,
+      builder: (context) => AlertDialog(
+        title: Text('發現新版 ${latest.version}'),
+        content: SizedBox(width: 560, child: SingleChildScrollView(child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: [
+            Text('目前版本：${WorkbenchUpdater.currentVersion}；最新版本：${latest.version}。'),
+            const SizedBox(height: 8),
+            Text('安裝檔：${installer.name}$sizeText'),
+            if (shownNotes.isNotEmpty) ...[
+              const SizedBox(height: 12),
+              const Text('版本說明：', style: TextStyle(fontWeight: FontWeight.bold)),
+              const SizedBox(height: 4),
+              SelectableText(shownNotes),
+            ],
+            const SizedBox(height: 12),
+            const Text('更新前建議先按「比對上傳」把修改同步上去。安裝時會覆蓋舊版，本機已下載的商品資料會保留。'),
+          ],
+        ))),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context, 'later'), child: const Text('稍後')),
+          TextButton(onPressed: () => Navigator.pop(context, 'page'), child: const Text('看版本頁')),
+          FilledButton(onPressed: () => Navigator.pop(context, 'update'), child: const Text('一鍵下載安裝')),
+        ],
+      ),
+    );
+    if (action == 'page') await WorkbenchUpdater.openReleasesPage();
+    if (action == 'update') await _downloadAndInstall();
+  }
+
+  Future<void> _downloadAndInstall() async {
+    final installer = _latest?.installer;
+    if (installer == null || _downloading) return;
+    setState(() { _downloading = true; _downloadProgress = 0; });
+    try {
+      final path = await WorkbenchUpdater.download(installer, onProgress: (received, total) {
+        if (mounted && total > 0) setState(() => _downloadProgress = received / total);
+      });
+      if (!mounted) return;
+      setState(() { _downloading = false; _downloadProgress = 0; });
+      final go = await showDialog<bool>(
+        context: context,
+        barrierDismissible: false,
+        builder: (context) => AlertDialog(
+          title: const Text('下載完成，開始安裝'),
+          content: Text('安裝檔已下載：${installer.name}\n按下「開始安裝」會關閉作業台並啟動安裝程式，請跟著安裝精靈完成覆蓋安裝。'),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('稍後自己裝')),
+            FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('開始安裝')),
+          ],
+        ),
+      );
+      if (go == true) await WorkbenchUpdater.launchInstaller(path);
+      else _message('安裝檔已下載，稍後可手動執行安裝。');
+    } catch (e) {
+      if (!mounted) return;
+      setState(() { _downloading = false; _downloadProgress = 0; });
+      _message('下載失敗：${e.toString().replaceFirst('Exception: ', '')}');
+    }
   }
 
   Future<void> _loadLocal() async {
@@ -1131,6 +1238,12 @@ class _HomeState extends State<Home> {
             const NavigationRailDestination(icon: Icon(Icons.history), label: Text('復原')),
           ],
           trailing: Expanded(child: Column(mainAxisAlignment: MainAxisAlignment.end, children: [
+            if (_updateAvailable)
+              IconButton(
+                tooltip: '發現新版，可一鍵更新',
+                onPressed: _promptUpdate,
+                icon: const Badge(child: Icon(Icons.system_update, color: brand)),
+              ),
             IconButton(
               tooltip: '登出',
               onPressed: () async {
@@ -1324,7 +1437,35 @@ class _HomeState extends State<Home> {
           const SizedBox(height: 16),
           Card(child: Padding(
             padding: const EdgeInsets.all(20),
-            child: Text('版本：Windows 作業台 $appVersion · 已連接盤點台雲端資料庫。'),
+            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Text('版本：Windows 作業台 $appVersion · 已連接盤點台雲端資料庫。'),
+              const SizedBox(height: 4),
+              Text(_updateMessage),
+              if (_downloading) ...[
+                const SizedBox(height: 12),
+                LinearProgressIndicator(value: _downloadProgress > 0 ? _downloadProgress : null),
+                const SizedBox(height: 4),
+                Text(_downloadProgress > 0 ? '下載中…${(_downloadProgress * 100).toStringAsFixed(0)}%' : '下載中…'),
+              ],
+              const SizedBox(height: 12),
+              Wrap(spacing: 8, children: [
+                FilledButton.icon(
+                  onPressed: _checkingUpdate || _downloading ? null : () => _checkUpdate(),
+                  icon: const Icon(Icons.refresh),
+                  label: Text(_checkingUpdate ? '檢查中…' : '檢查更新'),
+                ),
+                if (_updateAvailable)
+                  FilledButton.tonalIcon(
+                    onPressed: _downloading ? null : _promptUpdate,
+                    icon: const Icon(Icons.system_update),
+                    label: const Text('一鍵下載安裝'),
+                  ),
+                TextButton(
+                  onPressed: WorkbenchUpdater.openReleasesPage,
+                  child: const Text('看版本頁'),
+                ),
+              ]),
+            ]),
           )),
         ]),
       );
