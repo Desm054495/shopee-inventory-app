@@ -644,7 +644,7 @@ class _HomeState extends State<Home> {
         actions: [
           TextButton(onPressed: () => Navigator.pop(dialogContext, <String>{}), child: const Text('取消')),
           FilledButton(
-            onPressed: () => Navigator.pop(dialogContext, {for (final diff in diffs) if (diff.selected) diff.code.toUpperCase()}: prefill),
+            onPressed: () => Navigator.pop(dialogContext, {for (final diff in diffs) if (diff.selected) diff.code.toUpperCase()}),
             child: const Text('上傳勾選的商品'),
           ),
         ],
@@ -701,7 +701,7 @@ class _HomeState extends State<Home> {
     final bytes = await file.readAsBytes();
     final dot = path.split('.').isNotEmpty ? path.split('.').last : 'jpg';
     final ext = dot.length <= 5 ? dot : 'jpg';
-    final name = path.split(Platform.pathSeparator).isNotEmpty ? path.split(Platform.pathSeparator).last : '商品照片.$ext';
+
     final prepare = await WorkbenchApi.call({
       'action': 'photoPrepare',
       'name': '商品照片-${DateTime.now().millisecondsSinceEpoch}.$ext',
@@ -1113,12 +1113,12 @@ class _HomeState extends State<Home> {
             child: Text('商品作業台', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 19, color: brand)),
           ),
           destinations: [
-            NavigationRailDestination(icon: const Icon(Icons.inventory_2_outlined), label: Text('商品作業${pendingCount > 0 ? '（$pendingCount）' : ''}鎖定')),
+            NavigationRailDestination(icon: const Icon(Icons.inventory_2_outlined), label: Text(pendingCount > 0 ? '商品作業（$pendingCount）' : '商品作業')),
             const NavigationRailDestination(icon: Icon(Icons.add_box_outlined), label: Text('現場建檔')),
             const NavigationRailDestination(icon: Icon(Icons.link), label: Text('綁條碼')),
             const NavigationRailDestination(icon: Icon(Icons.assignment_outlined), label: Text('選品資料卡')),
             const NavigationRailDestination(icon: Icon(Icons.history), label: Text('復原')),
-          ].map((destination) => NavigationRailDestination(icon: destination.icon, label: Text((destination.label as Text).data!.replaceAll('鎖定', '')))).toList(),
+          ],
           trailing: Expanded(child: Column(mainAxisAlignment: MainAxisAlignment.end, children: [
             IconButton(
               tooltip: '登出',
