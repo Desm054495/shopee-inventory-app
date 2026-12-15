@@ -1,77 +1,480 @@
 import 'dart:convert';
-import 'package:csv/csv.dart';
 
-const productCsvHeaders = <String>[
-  '商品編號', '品名', '型號', '關鍵詞', '廠牌', '庫存位置',
-  '庫存數量', '採購價', '售價', '最低售價', '條碼', '備註',
-];
-const _aliases = <String, String>{
-  'code': '商品編號', 'name': '品名', 'model': '型號', 'keywords': '關鍵詞',
-  'brand': '廠牌', 'location': '庫存位置', 'systemQty': '庫存數量',
-  'cost': '採購價', 'price': '售價', 'minPrice': '最低售價',
-  'barcodes': '條碼', 'note': '備註',
-};
+/// Windows 商品作業台的商品資料模型，與手機版 App、盤點台後端共用同一套 25 欄。
+///
+/// 25 欄順序（跟後端 mobile export / import 一致）：
+/// [0]編號 [1]品名 [2]型號 [3]關鍵詞 [4]廠牌 [5]庫存區 [6]庫位 [7]系統庫存
+/// [8]採購價 [9]售價 [10]最低售價 [11]蝦皮 [12]露天 [13]狀態 [14]條碼 [15]備註
+/// [16]購買網址 [17]通路價 [18]比價狀態 [19]比價時間 [20]照片 [21]價格紀錄
+/// [22]上次盤點數量 [23]上次盤點時間 [24]條碼來源
 
-class Product {
-  Product(this.values);
-  final Map<String, String> values;
-  String get code => values['商品編號'] ?? '';
-  String get name => values['品名'] ?? '';
+int _int(dynamic value) {
+  if (value == null) return 0;
+  if (value is int) return value;
+  if (value is double) return value.round();
+  if (value is bool) return value ? 1 : 0;
+  final text = '$value'.replaceAll(RegExp(r'[^0-9\-]'), '');
+  if (text.isEmpty || text == '-') return 0;
+  return int.tryParse(text) ?? 0;
+}
+
+double _double(dynamic value) {
+  if (value == null) return 0;
+  if (value is double) return value;
+  if (value is int) return value.toDouble();
+  if (value is bool) return value ? 1 : 0;
+  final text = '$value'.replaceAll(RegExp(r'[^0-9.\-]'), '');
+  if (text.isEmpty) return 0;
+  return double.tryParse(text) ?? 0;
+}
+
+bool _bool(dynamic value) {
+  if (value is bool) return value;
+  final text = '$value'.trim().toLowerCase();
+  return ['1', 'true', '是', 'y', 'yes'].contains(text);
+}
+
+List<String> _stringList(dynamic value) {
+  if (value == null) return [];
+  if (value is List) {
+    return value.map((entry) => '$entry'.trim()).where((entry) => entry.isNotEmpty).toList();
+  }
+  final text = '$value'.trim();
+  if (text.isEmpty) return [];
+  if (text.startsWith('[')) {
+    try {
+      final decoded = jsonDecode(text);
+      if (decoded is List) {
+        return decoded.map((entry) => '$entry'.trim()).where((entry) => entry.isNotEmpty).toList();
+      }
+    } catch (_) {}
+  }
+  return text.split(RegExp(r'[|,，、;；/\s]+')).map((entry) => entry.trim()).where((entry) => entry.isNotEmpty).toList();
+}
+
+Map<String, String> _sourceMap(dynamic value) {
+  if (value == null) return {};
+  if (value is Map) {
+    final out = <String, String>{};
+    for (final entry in value.entries) {
+      final key = '${entry.key}'.trim();
+      final source = '${entry.value}'.trim();
+      if (key.isNotEmpty && source.isNotEmpty) out[key] = source;
+    }
+    return out;
+  }
+  final text = '$value'.trim();
+  if (text.isEmpty) return {};
+  try {
+    final decoded = jsonDecode(text);
+    if (decoded is Map) return _sourceMap(decoded);
+  } catch (_) {}
+  return {};
+}
+
+List<Map<String, dynamic>> _historyList(dynamic value) {
+  if (value == null) return [];
+  if (value is List) {
+    return value.whereType<Map>().map((entry) => Map<String, dynamic>.from(entry)).toList();
+  }
+  final text = '$value'.trim();
+  if (text.isEmpty) return [];
+  try {
+    final decoded = jsonDecode(text);
+    if (decoded is List) {
+      return decoded.whereType<Map>().map((entry) => Map<String, dynamic>.from(entry)).toList();
+    }
+  } catch (_) {}
+  return [];
+}
+
+String _cell(List<Object?> row, int index) => index < row.length ? '${row[index] ?? ''}' : '';
+
+List<String> _splitCell(String text) {
+  if (text.trim().isEmpty) return [];
+  return text.split('|').map((entry) => entry.trim()).where((entry) => entry.isNotEmpty).toList();
+}
+
+class StockItem {
+  StockItem({
+    required this.code,
+    required this.name,
+    this.model = '',
+    this.keywords = '',
+    this.brandName = '',
+    this.stockZone = '',
+    this.location = '',
+    this.systemQty = 0,
+    this.cost = 0,
+    this.price = 0,
+    this.minPrice = 0,
+    this.shopeeListed = false,
+    this.rutenListed = false,
+    this.status = '正常',
+    this.barcodes = const [],
+    this.barcodeSources = const {},
+    this.note = '',
+    this.buyUrl = '',
+    this.buyPrice = 0,
+    this.buyPriceStatus = '未比價',
+    this.buyPriceCheckedAt = 0,
+    this.photos = const [],
+    this.photosLocal = const [],
+    this.priceHistory = const [],
+    this.lastCountedQty = -1,
+    this.lastCountedAt = 0,
+    this.id = '',
+  });
+
+  final String code;
+  String name;
+  String model;
+  String keywords;
+  String brandName;
+  String stockZone;
+  String location;
+  int systemQty;
+  double cost;
+  double price;
+  double minPrice;
+  bool shopeeListed;
+  bool rutenListed;
+  String status;
+  List<String> barcodes;
+
+  /// 這個條碼是哪一家進的貨：{ 條碼: 店家名稱 }
+  Map<String, String> barcodeSources;
+
+  String note;
+  String buyUrl;
+  double buyPrice;
+  String buyPriceStatus;
+  int buyPriceCheckedAt;
+
+  /// 已經在盤點台的照片網址
+  List<String> photos;
+
+  /// 還在本機、按上傳才會送上去的照片路徑（Windows 上就是選到的檔案路徑）
+  List<String> photosLocal;
+
+  /// 價格變更歷史：新的一筆在最前面
+  List<Map<String, dynamic>> priceHistory;
+  int lastCountedQty;
+  int lastCountedAt;
+  String id;
+
+  factory StockItem.fromMap(Map<String, dynamic> map) => StockItem(
+        code: '${map['code'] ?? ''}',
+        name: '${map['name'] ?? ''}',
+        model: '${map['model'] ?? ''}',
+        keywords: '${map['keywords'] ?? ''}',
+        brandName: '${map['brand'] ?? ''}',
+        stockZone: '${map['stockZone'] ?? ''}',
+        location: '${map['location'] ?? ''}',
+        systemQty: _int(map['systemQty']),
+        cost: _double(map['cost']),
+        price: _double(map['price']),
+        minPrice: _double(map['minPrice']),
+        shopeeListed: _bool(map['shopeeListed']),
+        rutenListed: _bool(map['rutenListed']),
+        status: '${map['status'] ?? '正常'}',
+        barcodes: _stringList(map['barcodes']),
+        barcodeSources: _sourceMap(map['barcodeSources']),
+        note: '${map['note'] ?? ''}',
+        buyUrl: '${map['buyUrl'] ?? ''}',
+        buyPrice: _double(map['buyPrice']),
+        buyPriceStatus: '${map['buyPriceStatus'] ?? '未比價'}',
+        buyPriceCheckedAt: _int(map['buyPriceCheckedAt']),
+        photos: _stringList(map['photos']),
+        photosLocal: _stringList(map['photosLocal']),
+        priceHistory: _historyList(map['priceHistory']),
+        lastCountedQty: map['lastCountedQty'] == null ? -1 : _int(map['lastCountedQty']),
+        lastCountedAt: _int(map['lastCountedAt']),
+        id: '${map['id'] ?? ''}',
+      );
+
+  /// 還沒上傳到盤點台的新商品（沒有雲端 id）
+  bool get isLocalOnly => id.isEmpty;
+
+  StockItem withPhotos({required List<String> photos, required List<String> photosLocal}) => StockItem(
+        code: code,
+        name: name,
+        model: model,
+        keywords: keywords,
+        brandName: brandName,
+        stockZone: stockZone,
+        location: location,
+        systemQty: systemQty,
+        cost: cost,
+        price: price,
+        minPrice: minPrice,
+        shopeeListed: shopeeListed,
+        rutenListed: rutenListed,
+        status: status,
+        barcodes: barcodes,
+        barcodeSources: barcodeSources,
+        note: note,
+        buyUrl: buyUrl,
+        buyPrice: buyPrice,
+        buyPriceStatus: buyPriceStatus,
+        buyPriceCheckedAt: buyPriceCheckedAt,
+        photos: photos,
+        photosLocal: photosLocal,
+        priceHistory: priceHistory,
+        lastCountedQty: lastCountedQty,
+        lastCountedAt: lastCountedAt,
+        id: id,
+      );
+
+  factory StockItem.fromRow(List<Object?> row) => StockItem(
+        code: _cell(row, 0).trim(),
+        name: _cell(row, 1),
+        model: _cell(row, 2),
+        keywords: _cell(row, 3),
+        brandName: _cell(row, 4),
+        stockZone: _cell(row, 5),
+        location: _cell(row, 6),
+        systemQty: _int(_cell(row, 7)),
+        cost: _double(_cell(row, 8)),
+        price: _double(_cell(row, 9)),
+        minPrice: _double(_cell(row, 10)),
+        shopeeListed: _bool(_cell(row, 11)),
+        rutenListed: _bool(_cell(row, 12)),
+        status: _cell(row, 13).isEmpty ? '正常' : _cell(row, 13),
+        barcodes: _splitCell(_cell(row, 14)),
+        barcodeSources: _sourceMap(_cell(row, 24)),
+        note: _cell(row, 15),
+        buyUrl: _cell(row, 16),
+        buyPrice: _double(_cell(row, 17)),
+        buyPriceStatus: _cell(row, 18).isEmpty ? '未比價' : _cell(row, 18),
+        buyPriceCheckedAt: _int(_cell(row, 19)),
+        photos: _splitCell(_cell(row, 20)),
+        priceHistory: _historyList(_cell(row, 21)),
+        lastCountedQty: _cell(row, 22).isEmpty ? -1 : _int(_cell(row, 22)),
+        lastCountedAt: _int(_cell(row, 23)),
+      );
+
+  Map<String, dynamic> toJson() => {
+        'code': code,
+        'name': name,
+        'model': model,
+        'keywords': keywords,
+        'brand': brandName,
+        'stockZone': stockZone,
+        'location': location,
+        'systemQty': systemQty,
+        'cost': cost,
+        'price': price,
+        'minPrice': minPrice,
+        'shopeeListed': shopeeListed,
+        'rutenListed': rutenListed,
+        'status': status,
+        'barcodes': barcodes,
+        'barcodeSources': barcodeSources,
+        'note': note,
+        'buyUrl': buyUrl,
+        'buyPrice': buyPrice,
+        'buyPriceStatus': buyPriceStatus,
+        'buyPriceCheckedAt': buyPriceCheckedAt,
+        'photos': photos,
+        'photosLocal': photosLocal,
+        'priceHistory': priceHistory,
+        'lastCountedQty': lastCountedQty,
+        'lastCountedAt': lastCountedAt,
+        'id': id,
+      };
+
+  List<Object?> toRow() => [
+        code,
+        name,
+        model,
+        keywords,
+        brandName,
+        stockZone,
+        location,
+        systemQty,
+        cost,
+        price,
+        minPrice,
+        shopeeListed ? '是' : '否',
+        rutenListed ? '是' : '否',
+        status,
+        barcodes.join('|'),
+        note,
+        buyUrl,
+        buyPrice,
+        buyPriceStatus,
+        buyPriceCheckedAt,
+        photos.join('|'),
+        priceHistory.isEmpty ? '' : jsonEncode(priceHistory),
+        lastCountedQty,
+        lastCountedAt,
+        barcodes.isEmpty || barcodeSources.isEmpty ? '' : jsonEncode(barcodeSources),
+      ];
+
   String get display => name.isEmpty ? code : name;
-  String get(String field) => values[field] ?? '';
-  List<String> toCsvRow() => productCsvHeaders.map(get).toList();
+  String get priceText => price == 0 ? '未填' : price.toStringAsFixed(price % 1 == 0 ? 0 : 2);
+}
 
-  factory Product.fromCsvRow(List<dynamic> row, Map<int, String> columns) {
-    final values = <String, String>{};
-    for (final entry in columns.entries) {
-      if (entry.key < row.length) {
-        values[entry.value] = '${row[entry.key] ?? ''}'.trim();
+StockItem? findProduct(List<StockItem> items, String input) {
+  final key = input.trim().toLowerCase();
+  if (key.isEmpty) return null;
+  for (final item in items) {
+    if (item.code.toLowerCase() == key) return item;
+    for (final barcode in item.barcodes) {
+      if (barcode.toLowerCase() == key) return item;
+    }
+  }
+  return null;
+}
+
+/// 一筆商品的一個欄位前後差異
+class FieldDiff {
+  FieldDiff(this.label, this.from, this.to, {this.isPrice = false});
+  final String label;
+  final String from;
+  final String to;
+  final bool isPrice;
+}
+
+/// 本次作業跟下載當時比，哪一筆商品變了什麼
+class ItemDiff {
+  ItemDiff({required this.item, this.base, required this.fields});
+  final StockItem item;
+  final StockItem? base;
+  final List<FieldDiff> fields;
+  bool selected = true;
+  bool get isNew => base == null;
+  String get code => item.code;
+}
+
+String fmtMoney(num value) => value == value.roundToDouble() ? value.toStringAsFixed(0) : value.toStringAsFixed(1);
+
+/// 12/04 13:20（本機時間）
+String fmtDateTime(int ms) {
+  final date = DateTime.fromMillisecondsSinceEpoch(ms).toLocal();
+  String two(int value) => value.toString().padLeft(2, '0');
+  return '${date.month}/${date.day} ${two(date.hour)}:${two(date.minute)}';
+}
+
+List<ItemDiff> computeItemDiffs(List<StockItem> items, List<StockItem> baseline) {
+  final byCode = <String, StockItem>{for (final entry in baseline) entry.code.trim().toUpperCase(): entry};
+  final result = <ItemDiff>[];
+  for (final item in items) {
+    final base = byCode[item.code.trim().toUpperCase()];
+    final fields = <FieldDiff>[];
+    if (base != null) {
+      void text(String label, String before, String after) {
+        if (before.trim() == after.trim()) return;
+        fields.add(FieldDiff(label, before.trim().isEmpty ? '（空）' : before, after.trim().isEmpty ? '（空）' : after));
+      }
+
+      void number(String label, num before, num after, {bool isPrice = false}) {
+        if (before == after) return;
+        fields.add(FieldDiff(label, fmtMoney(before), fmtMoney(after), isPrice: isPrice));
+      }
+
+      text('品名', base.name, item.name);
+      text('型號', base.model, item.model);
+      text('庫位', base.location, item.location);
+      number('系統庫存', base.systemQty, item.systemQty);
+      number('採購價', base.cost, item.cost, isPrice: true);
+      number('售價', base.price, item.price, isPrice: true);
+      number('最低售價', base.minPrice, item.minPrice, isPrice: true);
+      text('狀態', base.status, item.status);
+      final beforeBarcode = base.barcodes.join('、');
+      final afterBarcode = item.barcodes.join('、');
+      text('條碼', beforeBarcode.isEmpty ? '（沒有）' : beforeBarcode, afterBarcode.isEmpty ? '（沒有）' : afterBarcode);
+      text('備註', base.note, item.note);
+      var samePhotos = base.photos.length == item.photos.length;
+      if (samePhotos) {
+        for (var index = 0; index < base.photos.length; index++) {
+          if (base.photos[index] != item.photos[index]) {
+            samePhotos = false;
+            break;
+          }
+        }
+      }
+      final localCount = item.photosLocal.length;
+      if (samePhotos && localCount > 0) samePhotos = false;
+      if (!samePhotos) {
+        final afterCount = item.photos.length + localCount;
+        fields.add(FieldDiff(
+          '照片',
+          base.photos.isEmpty ? '（沒有）' : '${base.photos.length} 張',
+          afterCount == 0 ? '（沒有）' : '$afterCount 張${localCount > 0 ? '（$localCount 張待上傳）' : ''}',
+        ));
       }
     }
-    return Product(values);
-  }
-}
-
-List<Product> parseProductCsv(String content) {
-  var normalized = content.startsWith('﻿') ? content.substring(1) : content;
-  normalized = normalized.replaceAll('\r\n', '\n').replaceAll('\r', '\n');
-  final rows = CsvToListConverter(eol: '\n').convert(normalized);
-  if (rows.isEmpty) throw const FormatException('檔案沒有資料列');
-  final headers = rows.first.map((value) => '$value'.trim()).toList();
-  final columns = <int, String>{};
-  for (var i = 0; i < headers.length; i++) {
-    final header = headers[i];
-    if (productCsvHeaders.contains(header)) {
-      columns[i] = header;
-    } else if (_aliases.containsKey(header)) {
-      columns[i] = _aliases[header]!;
+    if (base == null || fields.isNotEmpty) {
+      result.add(ItemDiff(item: item, base: base, fields: fields));
     }
   }
-  if (!columns.containsValue('商品編號') || !columns.containsValue('品名')) {
-    throw const FormatException('CSV 至少要有「商品編號」與「品名」欄');
-  }
-  return rows.skip(1)
-      .where((row) => row.any((value) => '$value'.trim().isNotEmpty))
-      .map((row) => Product.fromCsvRow(row, columns))
-      .toList();
+  result.sort((left, right) {
+    if (left.isNew != right.isNew) return left.isNew ? -1 : 1;
+    return left.item.location.compareTo(right.item.location);
+  });
+  return result;
 }
 
-String encodeProductCsv(List<Product> products) =>
-    '﻿${const ListToCsvConverter().convert([
-      productCsvHeaders,
-      ...products.map((product) => product.toCsvRow()),
-    ])}';
+/// 一張選品資料卡：上傳的新商品要填的 6 項必填
+class SelectionCard {
+  SelectionCard({
+    required this.code,
+    required this.name,
+    this.model = '',
+    this.barcodes = const [],
+    this.photos = const [],
+    this.supplierSource = '',
+    this.category = '',
+    this.priceRange = '',
+    this.spec = '',
+    this.supplier = '',
+    this.url = '',
+    this.sellingPoints = '',
+    this.doneAt = 0,
+  });
 
-List<String> findBarcodeMatches(String text, List<Product> products) {
-  final codes = RegExp(r'(?<!\d)\d{8,14}(?!\d)')
-      .allMatches(text).map((match) => match.group(0)!).toList();
-  return codes.map((code) {
-    final matches = products.where((product) => product
-        .get('條碼')
-        .split(RegExp(r'[,，|、;；\s]+'))
-        .contains(code));
-    return '$code\t${matches.isEmpty ? '未匹配' : matches.map((p) => '${p.code} ${p.display}').join('、')}';
-  }).toList();
+  final String code;
+  final String name;
+  final String model;
+  final List<String> barcodes;
+  final List<String> photos;
+
+  /// 商品檔條碼記的進貨店家，第一次打開先用它當供應商
+  final String supplierSource;
+
+  String category;
+  String priceRange;
+  String spec;
+  String supplier;
+  String url;
+  String sellingPoints;
+  int doneAt;
+
+  factory SelectionCard.fromMap(Map<String, dynamic> map) => SelectionCard(
+        code: '${map['code'] ?? ''}',
+        name: '${map['name'] ?? ''}',
+        model: '${map['model'] ?? ''}',
+        barcodes: _stringList(map['barcodes']),
+        photos: _stringList(map['photos']),
+        supplierSource: '${map['supplierSource'] ?? ''}',
+        category: '${map['cardCategory'] ?? ''}',
+        priceRange: '${map['cardPriceRange'] ?? ''}',
+        spec: '${map['cardSpec'] ?? ''}',
+        supplier: '${map['cardSupplier'] ?? ''}',
+        url: '${map['cardUrl'] ?? ''}',
+        sellingPoints: '${map['cardSellingPoints'] ?? ''}',
+        doneAt: _int(map['cardDoneAt']),
+      );
+
+  /// 6 項必填已經填了幾個
+  int get filledCount => [category, priceRange, spec, supplier, url, sellingPoints]
+      .where((value) => value.trim().isNotEmpty)
+      .length;
+
+  bool get complete => filledCount >= 6;
+  bool get done => doneAt > 0;
 }
 
 String encodeAuditEntry(DateTime at, String actor, String action, String detail) =>

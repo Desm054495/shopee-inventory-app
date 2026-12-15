@@ -1,7 +1,7 @@
 name: Windows 商品作業台
 on:
   push:
-    branches: [cubelv-cli-windows-product-workbench, cubelv-cli-windows-installable]
+    branches: [cubelv-cli-windows-product-workbench, cubelv-cli-windows-installable, cubelv-cli-central-workbench-auth-v2]
     paths:
       - 'windows_workbench/**'
       - '.github/workflows/windows-workbench.yml'
@@ -17,6 +17,8 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: cubelv-cli-central-workbench-auth-v2
       - name: 安裝 Flutter 安裝流程需要的解壓工具
         shell: pwsh
         run: choco install unzip -y --no-progress
