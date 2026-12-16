@@ -1,5 +1,5 @@
 #define MyAppName "Windows 商品作業台"
-#define MyAppVersion "0.3.4"
+#define MyAppVersion "0.3.5"
 #define MyAppExeName "windows_product_workbench.exe"
 
 [Setup]

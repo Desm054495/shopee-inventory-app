@@ -381,6 +381,7 @@ class StockCountSheet {
     required this.submittedAt,
     required this.approvedAt,
     this.isCurrentSeason = false,
+    this.progressMode = 'qty',
   });
 
   final String id;
@@ -402,6 +403,10 @@ class StockCountSheet {
   final int submittedAt;
   final int approvedAt;
   final bool isCurrentSeason;
+  /// qty 看實盤數量；audit 是外店盤查區，看有沒有確認盤查過
+  final String progressMode;
+
+  bool get isAuditMode => progressMode == 'audit' || zoneFilter == 'external';
 
   factory StockCountSheet.fromMap(Map<String, dynamic> map) {
     final total = _int(map['totalItems'] ?? map['total']);
@@ -428,6 +433,7 @@ class StockCountSheet {
       submittedAt: _int(map['submittedAt']),
       approvedAt: _int(map['approvedAt']),
       isCurrentSeason: map['isCurrentSeason'] == true,
+      progressMode: '${map['progressMode'] ?? ((map['zoneFilter'] ?? '') == 'external' ? 'audit' : 'qty')}',
     );
   }
 
@@ -454,6 +460,10 @@ class StockCountLine {
     required this.countedQty,
     required this.diff,
     required this.barcodes,
+    this.audited = false,
+    this.auditAt = 0,
+    this.auditBy = '',
+    this.status = '',
   });
 
   final String id;
@@ -466,6 +476,10 @@ class StockCountLine {
   int? countedQty;
   int? diff;
   final List<String> barcodes;
+  bool audited;
+  int auditAt;
+  String auditBy;
+  final String status;
 
   factory StockCountLine.fromMap(Map<String, dynamic> map) => StockCountLine(
         id: '${map['id'] ?? ''}',
@@ -478,11 +492,21 @@ class StockCountLine {
         countedQty: map['countedQty'] == null ? null : _int(map['countedQty']),
         diff: map['diff'] == null ? null : _int(map['diff']),
         barcodes: ((map['barcodes'] as List?) ?? const []).map((one) => '$one').toList(),
+        audited: map['audited'] == true,
+        auditAt: _int(map['auditAt']),
+        auditBy: '${map['auditBy'] ?? ''}',
+        status: '${map['status'] ?? ''}',
       );
 
   void applyCounted(int? qty) {
     countedQty = qty;
     diff = qty == null ? null : qty - systemQty;
+  }
+
+  void applyAudited(bool value, int at, String by) {
+    audited = value;
+    auditAt = at;
+    auditBy = by;
   }
 }
 

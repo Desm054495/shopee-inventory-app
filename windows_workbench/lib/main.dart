@@ -16,7 +16,7 @@ const brand = Color(0xFF246B5E);
 const _secureStorage = FlutterSecureStorage();
 
 /// Windows 作業台版本，發新版時一起改。
-const String appVersion = '0.3.4';
+const String appVersion = '0.3.5';
 
 /// 盤點台手機資料介面：Windows 用員工登入憑證走同一套，不用手機通行碼。
 const String apiBase = 'https://app-api.cubelv.com';
@@ -1295,6 +1295,38 @@ class _HomeState extends State<Home> {
     }
   }
 
+  Future<void> _toggleAudited(StockCountLine line) async {
+    final sheet = openCount;
+    if (sheet == null) return;
+    if (sheet.status != '進行中') {
+      _message('這張盤點單目前是「${sheet.status}」，不能再改盤查狀態');
+      return;
+    }
+    final target = !line.audited;
+    setState(() => savingCountLineId = line.id);
+    try {
+      final result = await WorkbenchApi.call({
+        'action': 'markAudited',
+        'countId': sheet.id,
+        'itemId': line.id,
+        'audited': target,
+        'by': 'Windows作業台',
+      });
+      if (result['ok'] != true) throw StateError('${result['error'] ?? '儲存失敗'}');
+      if (!mounted) return;
+      setState(() {
+        line.applyAudited(target, (int.tryParse('${result['auditAt'] ?? ''}') ?? 0), '${result['auditBy'] ?? ''}');
+        final summaryRaw = result['summary'];
+        if (summaryRaw is Map) sheet.applySummary(Map<String, dynamic>.from(summaryRaw));
+      });
+      _message(target ? '已標記盤查：${line.name.isEmpty ? line.code : line.name}' : '已改回未盤查：${line.name.isEmpty ? line.code : line.name}');
+    } catch (e) {
+      _message('儲存失敗：$e');
+    } finally {
+      if (mounted) setState(() => savingCountLineId = null);
+    }
+  }
+
   String _countPercent(int counted, int total) {
     if (total <= 0 || counted <= 0) return '0%';
     final value = counted / total * 100;
@@ -1304,10 +1336,17 @@ class _HomeState extends State<Home> {
 
   List<StockCountLine> get _filteredCountLines {
     final keyword = countDetailSearch.trim().toLowerCase();
+    final audit = openCount?.isAuditMode == true;
     return countLines.where((line) {
-      if (countDetailFilter == 'uncounted' && line.countedQty != null) return false;
-      if (countDetailFilter == 'counted' && line.countedQty == null) return false;
-      if (countDetailFilter == 'diff' && (line.diff == null || line.diff == 0)) return false;
+      if (audit) {
+        if (countDetailFilter == 'uncounted' && line.audited) return false;
+        if (countDetailFilter == 'counted' && !line.audited) return false;
+        if (countDetailFilter == 'diff') return false;
+      } else {
+        if (countDetailFilter == 'uncounted' && line.countedQty != null) return false;
+        if (countDetailFilter == 'counted' && line.countedQty == null) return false;
+        if (countDetailFilter == 'diff' && (line.diff == null || line.diff == 0)) return false;
+      }
       if (keyword.isEmpty) return true;
       return '${line.code} ${line.name} ${line.location} ${line.barcodes.join(' ')}'.toLowerCase().contains(keyword);
     }).toList();
@@ -1702,8 +1741,8 @@ class _HomeState extends State<Home> {
                               ]),
                               const SizedBox(height: 6),
                               Text(
-                                '未盤 ${sheet.uncounted} 件 · 差異 ${sheet.diffCount} 筆'
-                                '${sheet.diffCount > 0 ? '（合計 ${sheet.diffTotal > 0 ? '+' : ''}${sheet.diffTotal}）' : ''}'
+                                '${sheet.isAuditMode ? '未盤查 ${sheet.uncounted} 件' : '未盤 ${sheet.uncounted} 件 · 差異 ${sheet.diffCount} 筆'}'
+                                '${!sheet.isAuditMode && sheet.diffCount > 0 ? '（合計 ${sheet.diffTotal > 0 ? '+' : ''}${sheet.diffTotal}）' : ''}'
                                 '${sheet.startedAt > 0 ? ' · 開單 ${fmtDateTime(sheet.startedAt)}' : ''}',
                                 style: const TextStyle(fontSize: 12, color: Colors.black54),
                               ),
@@ -1749,7 +1788,7 @@ class _HomeState extends State<Home> {
               Row(children: [
                 Text('${sheet.season.isEmpty ? '' : '${sheet.season} · '}${sheet.scopeText}', style: const TextStyle(color: Colors.black54)),
                 const Spacer(),
-                Text('狀態：${sheet.status}${editable ? '（可填數量）' : '（唯讀）'}', style: const TextStyle(fontWeight: FontWeight.w600)),
+                Text('狀態：${sheet.status}${editable ? (sheet.isAuditMode ? '（可確認盤查）' : '（可填數量）') : '（唯讀）'}', style: const TextStyle(fontWeight: FontWeight.w600)),
               ]),
               const SizedBox(height: 8),
               ClipRRect(
@@ -1762,10 +1801,18 @@ class _HomeState extends State<Home> {
               ),
               const SizedBox(height: 8),
               Text(
-                '已盤 ${sheet.countedCount} / ${sheet.totalItems}（${_countPercent(sheet.countedCount, sheet.totalItems)}） · 未盤 ${sheet.uncounted}'
-                ' · 差異 ${sheet.diffCount} 筆${sheet.diffCount > 0 ? '，合計 ${sheet.diffTotal > 0 ? '+' : ''}${sheet.diffTotal}' : ''}',
+                sheet.isAuditMode
+                    ? '已盤查 ${sheet.countedCount} / ${sheet.totalItems}（${_countPercent(sheet.countedCount, sheet.totalItems)}） · 未盤查 ${sheet.uncounted}'
+                    : '已盤 ${sheet.countedCount} / ${sheet.totalItems}（${_countPercent(sheet.countedCount, sheet.totalItems)}） · 未盤 ${sheet.uncounted}'
+                      ' · 差異 ${sheet.diffCount} 筆${sheet.diffCount > 0 ? '，合計 ${sheet.diffTotal > 0 ? '+' : ''}${sheet.diffTotal}' : ''}',
                 style: const TextStyle(fontSize: 15, fontWeight: FontWeight.bold),
               ),
+              if (sheet.isAuditMode)
+                const Padding(
+                  padding: EdgeInsets.only(top: 4),
+                  child: Text('外店盤查：核對價錢、條碼、品名與要不要下架；按「確認無誤」或改過商品資料就算已盤查',
+                      style: TextStyle(fontSize: 12, color: Colors.black54)),
+                ),
             ]),
           ),
         ),
@@ -1778,11 +1825,21 @@ class _HomeState extends State<Home> {
           const SizedBox(width: 12),
           ChoiceChip(label: Text('全部 ${countLines.length}'), selected: countDetailFilter == 'all', onSelected: (_) => setState(() => countDetailFilter = 'all')),
           const SizedBox(width: 6),
-          ChoiceChip(label: Text('未盤 ${countLines.where((one) => one.countedQty == null).length}'), selected: countDetailFilter == 'uncounted', onSelected: (_) => setState(() => countDetailFilter = 'uncounted')),
+          ChoiceChip(
+            label: Text('${sheet.isAuditMode ? '未盤查' : '未盤'} ${countLines.where((one) => (sheet.isAuditMode ? !one.audited : one.countedQty == null)).length}'),
+            selected: countDetailFilter == 'uncounted',
+            onSelected: (_) => setState(() => countDetailFilter = 'uncounted'),
+          ),
           const SizedBox(width: 6),
-          ChoiceChip(label: Text('已盤 ${countLines.where((one) => one.countedQty != null).length}'), selected: countDetailFilter == 'counted', onSelected: (_) => setState(() => countDetailFilter = 'counted')),
-          const SizedBox(width: 6),
-          ChoiceChip(label: Text('有差異 ${countLines.where((one) => one.diff != null && one.diff != 0).length}'), selected: countDetailFilter == 'diff', onSelected: (_) => setState(() => countDetailFilter = 'diff')),
+          ChoiceChip(
+            label: Text('${sheet.isAuditMode ? '已盤查' : '已盤'} ${countLines.where((one) => (sheet.isAuditMode ? one.audited : one.countedQty != null)).length}'),
+            selected: countDetailFilter == 'counted',
+            onSelected: (_) => setState(() => countDetailFilter = 'counted'),
+          ),
+          if (!sheet.isAuditMode) ...[
+            const SizedBox(width: 6),
+            ChoiceChip(label: Text('有差異 ${countLines.where((one) => one.diff != null && one.diff != 0).length}'), selected: countDetailFilter == 'diff', onSelected: (_) => setState(() => countDetailFilter = 'diff')),
+          ],
         ]),
         const SizedBox(height: 10),
         Expanded(child: Card(child: countDetailLoading && countLines.isEmpty
@@ -1793,6 +1850,38 @@ class _HomeState extends State<Home> {
                     itemCount: shown.length,
                     itemBuilder: (context, index) {
                       final line = shown[index];
+                      if (sheet.isAuditMode) {
+                        final atText = line.auditAt > 0
+                            ? '盤查 ${fmtDateTime(line.auditAt)}${line.auditBy.isEmpty ? '' : ' · ${line.auditBy}'}'
+                            : '';
+                        return ListTile(
+                          dense: true,
+                          title: Text(line.name.isEmpty ? line.code : line.name, maxLines: 1, overflow: TextOverflow.ellipsis),
+                          subtitle: Text(
+                            '${line.code}${line.location.isEmpty ? '' : ' · ${line.location}'}'
+                            '${line.status.isNotEmpty && line.status != '正常' ? ' · ${line.status}' : ''}'
+                            '${atText.isEmpty ? '' : ' · $atText'}',
+                            style: const TextStyle(fontSize: 12),
+                          ),
+                          trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+                            Text(
+                              line.audited ? '已盤查' : '未盤查',
+                              style: TextStyle(fontWeight: FontWeight.w600, color: line.audited ? brand : Colors.black45),
+                            ),
+                            const SizedBox(width: 12),
+                            SizedBox(
+                              width: 104,
+                              child: savingCountLineId == line.id
+                                  ? const Center(child: SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2)))
+                                  : OutlinedButton(
+                                      onPressed: savingCountLineId == null && editable ? () => _toggleAudited(line) : null,
+                                      child: Text(line.audited ? '取消盤查' : '確認無誤'),
+                                    ),
+                            ),
+                          ]),
+                          onTap: savingCountLineId == null && editable ? () => _toggleAudited(line) : null,
+                        );
+                      }
                       final diff = line.diff;
                       final diffText = diff == null ? '' : (diff == 0 ? '無差異' : '差異 ${diff > 0 ? '+' : ''}$diff');
                       return ListTile(
