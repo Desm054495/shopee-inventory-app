@@ -16,7 +16,7 @@ const brand = Color(0xFF246B5E);
 const _secureStorage = FlutterSecureStorage();
 
 /// Windows 作業台版本，發新版時一起改。
-const String appVersion = '0.3.3';
+const String appVersion = '0.3.4';
 
 /// 盤點台手機資料介面：Windows 用員工登入憑證走同一套，不用手機通行碼。
 const String apiBase = 'https://app-api.cubelv.com';
@@ -238,6 +238,19 @@ class _HomeState extends State<Home> {
   List<SelectionCard> cards = [];
   bool cardsLoading = false;
   String cardsNotice = '';
+
+  // 盤點單分頁：清單、明細與填實盤數量（跟手機 App 共用同一套雲端資料）
+  List<StockCountSheet> countSheets = [];
+  bool countsLoading = false;
+  String countsNotice = '';
+  String countsSeason = '';
+  StockCountSheet? openCount;
+  List<StockCountLine> countLines = [];
+  bool countDetailLoading = false;
+  String countDetailNotice = '';
+  String countDetailSearch = '';
+  String countDetailFilter = 'all';
+  String? savingCountLineId;
   Timer? _sessionTimer;
   bool _sessionCheckRunning = false;
   bool _checkingUpdate = false;
@@ -1153,6 +1166,153 @@ class _HomeState extends State<Home> {
     }
   }
 
+  Future<void> _loadCounts() async {
+    if (countsLoading) return;
+    setState(() { countsLoading = true; countsNotice = ''; });
+    try {
+      final result = await WorkbenchApi.call({'action': 'counts'});
+      if (result['ok'] != true) throw StateError('${result['error'] ?? '讀取失敗'}');
+      final list = ((result['counts'] as List?) ?? <dynamic>[])
+          .map((row) => StockCountSheet.fromMap(Map<String, dynamic>.from(row as Map)))
+          .toList();
+      final seasonRaw = result['season'];
+      final season = seasonRaw is Map ? Map<String, dynamic>.from(seasonRaw) : <String, dynamic>{};
+      if (!mounted) return;
+      setState(() {
+        countSheets = list;
+        countsSeason = '${season['label'] ?? ''}';
+        countsNotice = list.isEmpty ? '目前沒有盤點單。' : '';
+      });
+    } catch (e) {
+      if (mounted) setState(() => countsNotice = '讀取盤點單失敗：$e');
+    } finally {
+      if (mounted) setState(() => countsLoading = false);
+    }
+  }
+
+  Future<void> _openCount(StockCountSheet sheet) async {
+    setState(() {
+      openCount = sheet;
+      countLines = [];
+      countDetailSearch = '';
+      countDetailFilter = 'all';
+      countDetailNotice = '';
+    });
+    await _loadCountDetail();
+  }
+
+  Future<void> _loadCountDetail() async {
+    final sheet = openCount;
+    if (sheet == null) return;
+    setState(() { countDetailLoading = true; countDetailNotice = ''; });
+    try {
+      final result = await WorkbenchApi.call({'action': 'countDetail', 'countId': sheet.id});
+      if (result['ok'] != true) throw StateError('${result['error'] ?? '讀取失敗'}');
+      final countRaw = result['count'];
+      final parsedSheet = countRaw is Map ? StockCountSheet.fromMap(Map<String, dynamic>.from(countRaw)) : sheet;
+      final parsedLines = ((result['items'] as List?) ?? <dynamic>[])
+          .map((row) => StockCountLine.fromMap(Map<String, dynamic>.from(row as Map)))
+          .toList();
+      if (!mounted) return;
+      setState(() {
+        openCount = parsedSheet;
+        countLines = parsedLines;
+      });
+    } catch (e) {
+      if (mounted) setState(() => countDetailNotice = '讀取盤點單失敗：$e');
+    } finally {
+      if (mounted) setState(() => countDetailLoading = false);
+    }
+  }
+
+  Future<void> _editCountQty(StockCountLine line) async {
+    final sheet = openCount;
+    if (sheet == null) return;
+    if (sheet.status != '進行中') {
+      _message('這張盤點單目前是「${sheet.status}」，不能再改數量');
+      return;
+    }
+    final controller = TextEditingController(text: line.countedQty == null ? '' : '${line.countedQty}');
+    final action = await showDialog<String>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('填實盤數量'),
+        content: SizedBox(width: 360, child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Text(line.name.isEmpty ? line.code : line.name, style: const TextStyle(fontWeight: FontWeight.w600)),
+          const SizedBox(height: 2),
+          Text('${line.code}${line.location.isEmpty ? '' : ' · ${line.location}'} · 系統數量 ${line.systemQty}',
+              style: const TextStyle(fontSize: 12, color: Colors.black54)),
+          const SizedBox(height: 12),
+          TextField(
+            controller: controller,
+            autofocus: true,
+            keyboardType: TextInputType.number,
+            decoration: const InputDecoration(labelText: '實盤數量', hintText: '0', border: OutlineInputBorder()),
+            onSubmitted: (_) => Navigator.pop(dialogContext, 'save'),
+          ),
+        ])),
+        actions: [
+          if (line.countedQty != null)
+            TextButton(onPressed: () => Navigator.pop(dialogContext, 'clear'), child: const Text('清除（回到未盤）')),
+          TextButton(onPressed: () => Navigator.pop(dialogContext), child: const Text('取消')),
+          FilledButton(onPressed: () => Navigator.pop(dialogContext, 'save'), child: const Text('儲存')),
+        ],
+      ),
+    );
+    if (action == null) { controller.dispose(); return; }
+    int? qty;
+    if (action == 'save') {
+      final parsed = int.tryParse(controller.text.trim());
+      controller.dispose();
+      if (parsed == null || parsed < 0) {
+        _message('實盤數量要填 0 或正整數');
+        return;
+      }
+      qty = parsed;
+    } else {
+      controller.dispose();
+    }
+    setState(() => savingCountLineId = line.id);
+    try {
+      final result = await WorkbenchApi.call({
+        'action': 'saveCountQty',
+        'countId': sheet.id,
+        'itemId': line.id,
+        'qty': qty,
+      });
+      if (result['ok'] != true) throw StateError('${result['error'] ?? '儲存失敗'}');
+      if (!mounted) return;
+      setState(() {
+        line.applyCounted(qty);
+        final summaryRaw = result['summary'];
+        if (summaryRaw is Map) sheet.applySummary(Map<String, dynamic>.from(summaryRaw));
+      });
+      _message(qty == null ? '已清除，回到未盤' : '已記下 ${line.name.isEmpty ? line.code : line.name}：實盤 $qty');
+    } catch (e) {
+      _message('儲存失敗：$e');
+    } finally {
+      if (mounted) setState(() => savingCountLineId = null);
+    }
+  }
+
+  String _countPercent(int counted, int total) {
+    if (total <= 0 || counted <= 0) return '0%';
+    final value = counted / total * 100;
+    if (value < 0.1) return '<0.1%';
+    return '${(value * 10).round() / 10}%';
+  }
+
+  List<StockCountLine> get _filteredCountLines {
+    final keyword = countDetailSearch.trim().toLowerCase();
+    return countLines.where((line) {
+      if (countDetailFilter == 'uncounted' && line.countedQty != null) return false;
+      if (countDetailFilter == 'counted' && line.countedQty == null) return false;
+      if (countDetailFilter == 'diff' && (line.diff == null || line.diff == 0)) return false;
+      if (keyword.isEmpty) return true;
+      return '${line.code} ${line.name} ${line.location} ${line.barcodes.join(' ')}'.toLowerCase().contains(keyword);
+    }).toList();
+  }
+
   Future<void> _openCard(SelectionCard card) async {
     final category = TextEditingController(text: card.category);
     final priceRange = TextEditingController(text: card.priceRange);
@@ -1264,13 +1424,16 @@ class _HomeState extends State<Home> {
 
   @override
   Widget build(BuildContext context) {
-    final pages = [_workPage(), _createPage(), _bindPage(), _cardsPage(), _restorePage()];
+    final pages = [_workPage(), _createPage(), _bindPage(), _cardsPage(), _countsPage(), _restorePage()];
     return Scaffold(
       body: Row(children: [
         NavigationRail(
           extended: true,
           selectedIndex: page,
-          onDestinationSelected: (index) => setState(() => page = index),
+          onDestinationSelected: (index) {
+            setState(() => page = index);
+            if (index == 4 && !countsLoading) _loadCounts();
+          },
           leading: const Padding(
             padding: EdgeInsets.all(20),
             child: Text('商品作業台', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 19, color: brand)),
@@ -1280,6 +1443,7 @@ class _HomeState extends State<Home> {
             const NavigationRailDestination(icon: Icon(Icons.add_box_outlined), label: Text('現場建檔')),
             const NavigationRailDestination(icon: Icon(Icons.link), label: Text('綁條碼')),
             const NavigationRailDestination(icon: Icon(Icons.assignment_outlined), label: Text('選品資料卡')),
+            const NavigationRailDestination(icon: Icon(Icons.fact_check_outlined), label: Text('盤點單')),
             const NavigationRailDestination(icon: Icon(Icons.history), label: Text('復原')),
           ],
           trailing: Expanded(child: Column(mainAxisAlignment: MainAxisAlignment.end, children: [
@@ -1470,6 +1634,198 @@ class _HomeState extends State<Home> {
                     ))),
         ]),
       );
+
+  Widget _countsPage() => openCount == null ? _countListPage() : _countDetailPage();
+
+  Widget _countListPage() => Padding(
+        padding: const EdgeInsets.all(24),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Row(children: [
+            Text('盤點單', style: Theme.of(context).textTheme.headlineMedium),
+            const SizedBox(width: 12),
+            if (countsSeason.isNotEmpty)
+              Text('本季：$countsSeason · 與手機 App 同步', style: const TextStyle(color: Colors.black54)),
+            const Spacer(),
+            OutlinedButton.icon(onPressed: countsLoading ? null : _loadCounts, icon: const Icon(Icons.refresh), label: const Text('重新整理')),
+          ]),
+          const SizedBox(height: 8),
+          if (countsNotice.isNotEmpty) Text(countsNotice, style: const TextStyle(color: Colors.black54)),
+          const SizedBox(height: 10),
+          Expanded(child: Card(child: countsLoading && countSheets.isEmpty
+              ? const Center(child: CircularProgressIndicator())
+              : countSheets.isEmpty
+                  ? const Center(child: Text('還沒有盤點單'))
+                  : ListView.separated(
+                      padding: const EdgeInsets.all(12),
+                      itemCount: countSheets.length,
+                      separatorBuilder: (_, __) => const Divider(height: 1),
+                      itemBuilder: (context, index) {
+                        final sheet = countSheets[index];
+                        return InkWell(
+                          onTap: () => _openCount(sheet),
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 6),
+                            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                              Row(children: [
+                                Expanded(child: Text(sheet.name, style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600))),
+                                Container(
+                                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                                  decoration: BoxDecoration(
+                                    color: brand.withValues(alpha: 0.10),
+                                    borderRadius: BorderRadius.circular(999),
+                                  ),
+                                  child: Text(sheet.status, style: const TextStyle(fontSize: 12, color: brand, fontWeight: FontWeight.w600)),
+                                ),
+                              ]),
+                              const SizedBox(height: 4),
+                              Text(
+                                '${sheet.season.isEmpty ? '' : '${sheet.season} · '}${sheet.scopeText}${sheet.isCurrentSeason ? ' · 本季' : ''}',
+                                style: const TextStyle(fontSize: 12, color: Colors.black54),
+                              ),
+                              const SizedBox(height: 8),
+                              Row(children: [
+                                Expanded(
+                                  child: ClipRRect(
+                                    borderRadius: BorderRadius.circular(4),
+                                    child: LinearProgressIndicator(
+                                      value: sheet.totalItems > 0 ? (sheet.countedCount / sheet.totalItems).clamp(0.0, 1.0) : 0,
+                                      minHeight: 7,
+                                      backgroundColor: const Color(0xFFE4E9E7),
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(width: 12),
+                                Text(
+                                  '${sheet.countedCount} / ${sheet.totalItems}（${_countPercent(sheet.countedCount, sheet.totalItems)}）',
+                                  style: const TextStyle(fontWeight: FontWeight.w600, color: brand),
+                                ),
+                              ]),
+                              const SizedBox(height: 6),
+                              Text(
+                                '未盤 ${sheet.uncounted} 件 · 差異 ${sheet.diffCount} 筆'
+                                '${sheet.diffCount > 0 ? '（合計 ${sheet.diffTotal > 0 ? '+' : ''}${sheet.diffTotal}）' : ''}'
+                                '${sheet.startedAt > 0 ? ' · 開單 ${fmtDateTime(sheet.startedAt)}' : ''}',
+                                style: const TextStyle(fontSize: 12, color: Colors.black54),
+                              ),
+                            ]),
+                          ),
+                        );
+                      },
+                    ))),
+        ]),
+      );
+
+  Widget _countDetailPage() {
+    final sheet = openCount!;
+    final shown = _filteredCountLines;
+    final editable = sheet.status == '進行中';
+    return Padding(
+      padding: const EdgeInsets.all(24),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Row(children: [
+          TextButton.icon(
+            onPressed: () {
+              setState(() {
+                openCount = null;
+                countLines = [];
+                countDetailNotice = '';
+              });
+              _loadCounts();
+            },
+            icon: const Icon(Icons.arrow_back),
+            label: const Text('回盤點單列表'),
+          ),
+          const SizedBox(width: 8),
+          Expanded(child: Text(sheet.name, style: Theme.of(context).textTheme.headlineMedium, overflow: TextOverflow.ellipsis)),
+          if (countDetailNotice.isNotEmpty)
+            Padding(padding: const EdgeInsets.only(right: 12), child: Text(countDetailNotice, style: const TextStyle(color: Colors.redAccent))),
+          OutlinedButton.icon(onPressed: countDetailLoading ? null : _loadCountDetail, icon: const Icon(Icons.refresh), label: const Text('重新整理')),
+        ]),
+        const SizedBox(height: 8),
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(14),
+            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Row(children: [
+                Text('${sheet.season.isEmpty ? '' : '${sheet.season} · '}${sheet.scopeText}', style: const TextStyle(color: Colors.black54)),
+                const Spacer(),
+                Text('狀態：${sheet.status}${editable ? '（可填數量）' : '（唯讀）'}', style: const TextStyle(fontWeight: FontWeight.w600)),
+              ]),
+              const SizedBox(height: 8),
+              ClipRRect(
+                borderRadius: BorderRadius.circular(4),
+                child: LinearProgressIndicator(
+                  value: sheet.totalItems > 0 ? (sheet.countedCount / sheet.totalItems).clamp(0.0, 1.0) : 0,
+                  minHeight: 8,
+                  backgroundColor: const Color(0xFFE4E9E7),
+                ),
+              ),
+              const SizedBox(height: 8),
+              Text(
+                '已盤 ${sheet.countedCount} / ${sheet.totalItems}（${_countPercent(sheet.countedCount, sheet.totalItems)}） · 未盤 ${sheet.uncounted}'
+                ' · 差異 ${sheet.diffCount} 筆${sheet.diffCount > 0 ? '，合計 ${sheet.diffTotal > 0 ? '+' : ''}${sheet.diffTotal}' : ''}',
+                style: const TextStyle(fontSize: 15, fontWeight: FontWeight.bold),
+              ),
+            ]),
+          ),
+        ),
+        const SizedBox(height: 10),
+        Row(children: [
+          SizedBox(width: 360, child: TextField(
+            onChanged: (value) => setState(() => countDetailSearch = value),
+            decoration: const InputDecoration(prefixIcon: Icon(Icons.search), hintText: '搜尋品名、編號、庫位、條碼', border: OutlineInputBorder()),
+          )),
+          const SizedBox(width: 12),
+          ChoiceChip(label: Text('全部 ${countLines.length}'), selected: countDetailFilter == 'all', onSelected: (_) => setState(() => countDetailFilter = 'all')),
+          const SizedBox(width: 6),
+          ChoiceChip(label: Text('未盤 ${countLines.where((one) => one.countedQty == null).length}'), selected: countDetailFilter == 'uncounted', onSelected: (_) => setState(() => countDetailFilter = 'uncounted')),
+          const SizedBox(width: 6),
+          ChoiceChip(label: Text('已盤 ${countLines.where((one) => one.countedQty != null).length}'), selected: countDetailFilter == 'counted', onSelected: (_) => setState(() => countDetailFilter = 'counted')),
+          const SizedBox(width: 6),
+          ChoiceChip(label: Text('有差異 ${countLines.where((one) => one.diff != null && one.diff != 0).length}'), selected: countDetailFilter == 'diff', onSelected: (_) => setState(() => countDetailFilter = 'diff')),
+        ]),
+        const SizedBox(height: 10),
+        Expanded(child: Card(child: countDetailLoading && countLines.isEmpty
+            ? const Center(child: CircularProgressIndicator())
+            : shown.isEmpty
+                ? const Center(child: Text('沒有符合的商品'))
+                : ListView.builder(
+                    itemCount: shown.length,
+                    itemBuilder: (context, index) {
+                      final line = shown[index];
+                      final diff = line.diff;
+                      final diffText = diff == null ? '' : (diff == 0 ? '無差異' : '差異 ${diff > 0 ? '+' : ''}$diff');
+                      return ListTile(
+                        dense: true,
+                        title: Text(line.name.isEmpty ? line.code : line.name, maxLines: 1, overflow: TextOverflow.ellipsis),
+                        subtitle: Text(
+                          '${line.code}${line.location.isEmpty ? '' : ' · ${line.location}'}'
+                          ' · 系統 ${line.systemQty}${line.countedQty == null ? '' : ' · $diffText'}',
+                          style: const TextStyle(fontSize: 12),
+                        ),
+                        trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+                          Text(
+                            line.countedQty == null ? '未盤' : '實盤 ${line.countedQty}',
+                            style: TextStyle(fontWeight: FontWeight.w600, color: line.countedQty == null ? Colors.black45 : brand),
+                          ),
+                          const SizedBox(width: 12),
+                          SizedBox(
+                            width: 78,
+                            child: savingCountLineId == line.id
+                                ? const Center(child: SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2)))
+                                : OutlinedButton(
+                                    onPressed: savingCountLineId == null && editable ? () => _editCountQty(line) : null,
+                                    child: const Text('填數量'),
+                                  ),
+                          ),
+                        ]),
+                        onTap: savingCountLineId == null && editable ? () => _editCountQty(line) : null,
+                      );
+                    },
+                  ))),
+      ]),
+    );
+  }
 
   Widget _restorePage() => Padding(
         padding: const EdgeInsets.all(24),

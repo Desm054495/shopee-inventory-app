@@ -359,6 +359,138 @@ List<BarcodeEntry> barcodeEntriesOf(StockItem item) {
   return (barcodes: barcodes, sources: sources);
 }
 
+/// 一張盤點單的即時摘要（雲端 mobile counts / countDetail 回傳）
+class StockCountSheet {
+  StockCountSheet({
+    required this.id,
+    required this.name,
+    required this.season,
+    required this.scope,
+    required this.zoneFilter,
+    required this.zoneLabel,
+    required this.scopeText,
+    required this.status,
+    required this.reviewNote,
+    required this.totalItems,
+    required this.countedCount,
+    required this.uncounted,
+    required this.diffCount,
+    required this.diffTotal,
+    required this.percent,
+    required this.startedAt,
+    required this.submittedAt,
+    required this.approvedAt,
+    this.isCurrentSeason = false,
+  });
+
+  final String id;
+  final String name;
+  final String season;
+  final String scope;
+  final String zoneFilter;
+  final String zoneLabel;
+  final String scopeText;
+  final String status;
+  final String reviewNote;
+  int totalItems;
+  int countedCount;
+  int uncounted;
+  int diffCount;
+  num diffTotal;
+  num percent;
+  final int startedAt;
+  final int submittedAt;
+  final int approvedAt;
+  final bool isCurrentSeason;
+
+  factory StockCountSheet.fromMap(Map<String, dynamic> map) {
+    final total = _int(map['totalItems'] ?? map['total']);
+    final counted = _int(map['countedCount']);
+    return StockCountSheet(
+      id: '${map['id'] ?? ''}',
+      name: '${map['name'] ?? '盤點單'}',
+      season: '${map['season'] ?? ''}',
+      scope: '${map['scope'] ?? ''}',
+      zoneFilter: '${map['zoneFilter'] ?? ''}',
+      zoneLabel: '${map['zoneLabel'] ?? ''}',
+      scopeText: '${map['scopeText'] ?? ''}',
+      status: '${map['status'] ?? '進行中'}',
+      reviewNote: '${map['reviewNote'] ?? ''}',
+      totalItems: total,
+      countedCount: counted,
+      uncounted: map['uncounted'] == null ? (total - counted).clamp(0, total) : _int(map['uncounted']),
+      diffCount: _int(map['diffCount']),
+      diffTotal: _num(map['diffTotal']),
+      percent: map['percent'] == null
+          ? (total > 0 ? (counted / total * 1000).round() / 10 : 0)
+          : _num(map['percent']),
+      startedAt: _int(map['startedAt']),
+      submittedAt: _int(map['submittedAt']),
+      approvedAt: _int(map['approvedAt']),
+      isCurrentSeason: map['isCurrentSeason'] == true,
+    );
+  }
+
+  void applySummary(Map<String, dynamic> summary) {
+    totalItems = _int(summary['total'] ?? summary['totalItems'] ?? totalItems);
+    countedCount = _int(summary['countedCount'] ?? countedCount);
+    uncounted = _int(summary['uncounted'] ?? uncounted);
+    diffCount = _int(summary['diffCount'] ?? diffCount);
+    diffTotal = _num(summary['diffTotal'] ?? diffTotal);
+    percent = _num(summary['percent'] ?? percent);
+  }
+}
+
+/// 盤點單裡的一件商品：系統數量、實盤數量（沒盤是 null）與差異
+class StockCountLine {
+  StockCountLine({
+    required this.id,
+    required this.code,
+    required this.name,
+    required this.location,
+    required this.stockZone,
+    required this.zoneLabel,
+    required this.systemQty,
+    required this.countedQty,
+    required this.diff,
+    required this.barcodes,
+  });
+
+  final String id;
+  final String code;
+  final String name;
+  final String location;
+  final String stockZone;
+  final String zoneLabel;
+  final int systemQty;
+  int? countedQty;
+  int? diff;
+  final List<String> barcodes;
+
+  factory StockCountLine.fromMap(Map<String, dynamic> map) => StockCountLine(
+        id: '${map['id'] ?? ''}',
+        code: '${map['code'] ?? ''}',
+        name: '${map['name'] ?? ''}',
+        location: '${map['location'] ?? ''}',
+        stockZone: '${map['stockZone'] ?? ''}',
+        zoneLabel: '${map['zoneLabel'] ?? ''}',
+        systemQty: _int(map['systemQty']),
+        countedQty: map['countedQty'] == null ? null : _int(map['countedQty']),
+        diff: map['diff'] == null ? null : _int(map['diff']),
+        barcodes: ((map['barcodes'] as List?) ?? const []).map((one) => '$one').toList(),
+      );
+
+  void applyCounted(int? qty) {
+    countedQty = qty;
+    diff = qty == null ? null : qty - systemQty;
+  }
+}
+
+num _num(Object? value) {
+  if (value is num) return value;
+  return num.tryParse('${value ?? ''}'.trim()) ?? 0;
+}
+
 StockItem? findProduct(List<StockItem> items, String input) {
   final key = input.trim().toLowerCase();
   if (key.isEmpty) return null;
