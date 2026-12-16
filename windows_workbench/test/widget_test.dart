@@ -48,4 +48,35 @@ void main() {
     expect(card.complete, isTrue);
     expect(card.filledCount, 6);
   });
+
+  test('多組條碼依來源店家配對，預設留一組空白', () {
+    final item = StockItem(
+      code: 'A-02',
+      name: '兩家店進貨',
+      barcodes: const ['111', '222'],
+      barcodeSources: const {'111': '店家甲', '222': '店家乙'},
+    );
+    final entries = barcodeEntriesOf(item);
+    expect(entries, hasLength(2));
+    expect(entries[0].source, '店家甲');
+    expect(entries[0].barcode, '111');
+    expect(entries[1].source, '店家乙');
+    expect(entries[1].barcode, '222');
+    final empty = barcodeEntriesOf(StockItem(code: 'A-03', name: '沒有條碼'));
+    expect(empty, hasLength(1));
+    expect(empty.single.barcode, isEmpty);
+  });
+
+  test('條碼組收成清單時會去掉空白列、保留店家對照', () {
+    final merged = mergeBarcodeEntries(const [
+      BarcodeEntry(barcode: '4710001', source: '泉友五金'),
+      BarcodeEntry(barcode: '', source: '沒填條碼的店'),
+      BarcodeEntry(barcode: '4710002', source: '蝦皮賣場 A'),
+      BarcodeEntry(barcode: '4710001', source: '泉友五金'),
+    ]);
+    expect(merged.barcodes, ['4710001', '4710002']);
+    expect(merged.sources['4710001'], '泉友五金');
+    expect(merged.sources['4710002'], '蝦皮賣場 A');
+    expect(merged.sources.containsKey(''), isFalse);
+  });
 }

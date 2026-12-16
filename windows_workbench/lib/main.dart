@@ -16,7 +16,7 @@ const brand = Color(0xFF246B5E);
 const _secureStorage = FlutterSecureStorage();
 
 /// Windows 作業台版本，發新版時一起改。
-const String appVersion = '0.3.2';
+const String appVersion = '0.3.3';
 
 /// 盤點台手機資料介面：Windows 用員工登入憑證走同一套，不用手機通行碼。
 const String apiBase = 'https://app-api.cubelv.com';
@@ -520,9 +520,12 @@ class _HomeState extends State<Home> {
     final price = TextEditingController(text: item.price == 0 ? '' : '${item.price}');
     final minPrice = TextEditingController(text: item.minPrice == 0 ? '' : '${item.minPrice}');
     final status = TextEditingController(text: item.status);
-    final barcodes = TextEditingController(text: item.barcodes.join('|'));
-    final sources = TextEditingController(
-        text: item.barcodeSources.entries.map((entry) => '${entry.key}=${entry.value}').join('\n'));
+    final barcodeGroups = barcodeEntriesOf(item)
+        .map((entry) => (
+              source: TextEditingController(text: entry.source),
+              barcode: TextEditingController(text: entry.barcode),
+            ))
+        .toList();
     final note = TextEditingController(text: item.note);
     final buyUrl = TextEditingController(text: item.buyUrl);
     final shopee = ValueNotifier<bool>(item.shopeeListed);
@@ -578,9 +581,58 @@ class _HomeState extends State<Home> {
             ),
           ]),
           const SizedBox(height: 8),
-          TextField(controller: barcodes, decoration: const InputDecoration(labelText: '條碼（多組用 | 隔開）', border: OutlineInputBorder())),
-          const SizedBox(height: 8),
-          TextField(controller: sources, minLines: 1, maxLines: 3, decoration: const InputDecoration(labelText: '條碼來源（一行一組：條碼=店家）', border: OutlineInputBorder())),
+          Align(
+            alignment: Alignment.centerLeft,
+            child: Text('進貨來源條碼', style: TextStyle(fontWeight: FontWeight.w600)),
+          ),
+          const SizedBox(height: 6),
+          for (var index = 0; index < barcodeGroups.length; index++)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 8),
+              child: Row(children: [
+                Expanded(
+                  child: TextField(
+                    controller: barcodeGroups[index].source,
+                    decoration: InputDecoration(
+                      labelText: barcodeGroups.length > 1 ? '來源店家 ${index + 1}' : '來源店家',
+                      hintText: '例如 泉友五金',
+                      border: const OutlineInputBorder(),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: TextField(
+                    controller: barcodeGroups[index].barcode,
+                    decoration: InputDecoration(
+                      labelText: barcodeGroups.length > 1 ? '店家條碼 ${index + 1}' : '店家條碼',
+                      border: const OutlineInputBorder(),
+                    ),
+                  ),
+                ),
+                if (barcodeGroups.length > 1)
+                  IconButton(
+                    tooltip: '移除這組',
+                    onPressed: () {
+                      updateDialog(() => barcodeGroups.removeAt(index));
+                    },
+                    icon: const Icon(Icons.delete_outline),
+                  ),
+              ]),
+            ),
+          Align(
+            alignment: Alignment.centerLeft,
+            child: OutlinedButton.icon(
+              onPressed: () => updateDialog(() {
+                barcodeGroups.add((
+                  source: TextEditingController(),
+                  barcode: TextEditingController(),
+                ));
+              }),
+              icon: const Icon(Icons.add),
+              label: const Text('新增來源店家'),
+            ),
+          ),
           const SizedBox(height: 8),
           TextField(controller: note, decoration: const InputDecoration(labelText: '備註', border: OutlineInputBorder())),
           const SizedBox(height: 8),
@@ -620,6 +672,8 @@ class _HomeState extends State<Home> {
       return;
     }
     if (ok != true) return;
+    final mergedBarcodes = mergeBarcodeEntries(barcodeGroups
+        .map((group) => BarcodeEntry(barcode: group.barcode.text, source: group.source.text)));
     item
       ..name = name.text.trim()
       ..model = model.text.trim()
@@ -632,21 +686,12 @@ class _HomeState extends State<Home> {
       ..price = double.tryParse(price.text.trim()) ?? 0
       ..minPrice = double.tryParse(minPrice.text.trim()) ?? 0
       ..status = status.text.trim().isEmpty ? '正常' : status.text.trim()
-      ..barcodes = barcodes.text.split(RegExp(r'[|,，、;；/\s]+')).map((entry) => entry.trim()).where((entry) => entry.isNotEmpty).toList()
+      ..barcodes = mergedBarcodes.barcodes
       ..note = note.text.trim()
       ..buyUrl = buyUrl.text.trim()
       ..shopeeListed = shopee.value
-      ..rutenListed = ruten.value;
-    final parsedSources = <String, String>{};
-    for (final line in sources.text.split('\n')) {
-      final text = line.trim();
-      if (text.isEmpty || !text.contains('=')) continue;
-      final index = text.indexOf('=');
-      final barcode = text.substring(0, index).trim();
-      final source = text.substring(index + 1).trim();
-      if (barcode.isNotEmpty && source.isNotEmpty) parsedSources[barcode] = source;
-    }
-    item.barcodeSources = parsedSources;
+      ..rutenListed = ruten.value
+      ..barcodeSources = mergedBarcodes.sources;
     await _saveLocal();
     if (mounted) setState(() => pendingCount = computeItemDiffs(items, baseline).length);
     _message('已儲存 ${item.code} 的修改；按「比對上傳」可先看差異再上傳。');

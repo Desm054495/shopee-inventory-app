@@ -316,6 +316,49 @@ class StockItem {
   String get priceText => price == 0 ? '未填' : price.toStringAsFixed(price % 1 == 0 ? 0 : 2);
 }
 
+/// 一組進貨來源條碼：來源店家和這家店的條碼。
+class BarcodeEntry {
+  const BarcodeEntry({required this.barcode, required this.source});
+  final String barcode;
+  final String source;
+}
+
+/// 把商品的條碼與來源店家整理成一組一組（店家＋條碼）；預設至少一組，沒有條碼時給一組空白。
+List<BarcodeEntry> barcodeEntriesOf(StockItem item) {
+  final entries = <BarcodeEntry>[];
+  final seen = <String>{};
+  for (final raw in item.barcodes) {
+    final barcode = raw.trim();
+    if (barcode.isEmpty || !seen.add(barcode)) continue;
+    entries.add(BarcodeEntry(barcode: barcode, source: (item.barcodeSources[barcode] ?? '').trim()));
+  }
+  for (final entry in item.barcodeSources.entries) {
+    final barcode = entry.key.trim();
+    if (barcode.isEmpty || !seen.add(barcode)) continue;
+    entries.add(BarcodeEntry(barcode: barcode, source: entry.value.trim()));
+  }
+  if (entries.isEmpty) entries.add(const BarcodeEntry(barcode: '', source: ''));
+  return entries;
+}
+
+/// 把表單上每一組（來源店家、店家條碼）收成要儲存的條碼清單與來源對照。
+({List<String> barcodes, Map<String, String> sources}) mergeBarcodeEntries(Iterable<BarcodeEntry> entries) {
+  final barcodes = <String>[];
+  final sources = <String, String>{};
+  for (final entry in entries) {
+    final barcode = entry.barcode.trim();
+    if (barcode.isEmpty) continue;
+    if (!barcodes.contains(barcode)) barcodes.add(barcode);
+    final source = entry.source.trim();
+    if (source.isNotEmpty) {
+      sources[barcode] = source;
+    } else {
+      sources.remove(barcode);
+    }
+  }
+  return (barcodes: barcodes, sources: sources);
+}
+
 StockItem? findProduct(List<StockItem> items, String input) {
   final key = input.trim().toLowerCase();
   if (key.isEmpty) return null;
