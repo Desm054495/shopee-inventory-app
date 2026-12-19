@@ -41,7 +41,7 @@ class WorkbenchUpdateInfo {
 
 class WorkbenchUpdater {
   /// 目前版本：發新版時跟著改，CI 打 tag 用 workbench-v<這裡的版本>。
-  static const currentVersion = '0.3.7';
+  static const currentVersion = '0.3.8';
   static const releasesPage =
       'https://github.com/Desm054495/shopee-inventory-app/releases/latest';
   static const _api =

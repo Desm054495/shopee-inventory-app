@@ -16,7 +16,7 @@ const brand = Color(0xFF246B5E);
 const _secureStorage = FlutterSecureStorage();
 
 /// Windows 作業台版本，發新版時一起改。
-const String appVersion = '0.3.7';
+const String appVersion = '0.3.8';
 
 /// 盤點台手機資料介面：Windows 用員工登入憑證走同一套，不用手機通行碼。
 const String apiBase = 'https://app-api.cubelv.com';
@@ -658,6 +658,20 @@ class _HomeState extends State<Home> {
             if (item.photosLocal.isNotEmpty)
               TextButton(onPressed: () => Navigator.pop(dialogContext, 'clear-photos'), child: const Text('清除待上傳照片')),
           ]),
+          const SizedBox(height: 8),
+          Align(
+            alignment: Alignment.centerLeft,
+            child: OutlinedButton.icon(
+              onPressed: () => Navigator.pop(dialogContext, 'price-checked'),
+              icon: const Icon(Icons.price_check),
+              label: Text(item.priceCheckedAt > 0 ? '已盤價完成（再按更新時間並儲存）' : '盤價完成'),
+            ),
+          ),
+          if (item.priceCheckedAt > 0)
+            Align(
+              alignment: Alignment.centerLeft,
+              child: Text('盤價完成：${fmtDateTime(item.priceCheckedAt)}${item.priceCheckedBy.isEmpty ? '' : ' · ${item.priceCheckedBy}'}', style: const TextStyle(fontSize: 12, color: Colors.black54)),
+            ),
         ]))),
         actions: [
           TextButton(onPressed: () => Navigator.pop(dialogContext, false), child: const Text('取消')),
@@ -684,7 +698,8 @@ class _HomeState extends State<Home> {
       if (mounted) setState(() => pendingCount = computeItemDiffs(items, baseline).length);
       return;
     }
-    if (ok != true) return;
+    final priceChecked = ok == 'price-checked';
+    if (ok != true && !priceChecked) return;
     final mergedBarcodes = mergeBarcodeEntries(barcodeGroups
         .map((group) => BarcodeEntry(barcode: group.barcode.text, source: group.source.text)));
     item
@@ -705,9 +720,13 @@ class _HomeState extends State<Home> {
       ..shopeeListed = shopee.value
       ..rutenListed = ruten.value
       ..barcodeSources = mergedBarcodes.sources;
+    if (priceChecked) {
+      item.priceCheckedAt = DateTime.now().millisecondsSinceEpoch;
+      item.priceCheckedBy = 'Windows作業台';
+    }
     await _saveLocal();
     if (mounted) setState(() => pendingCount = computeItemDiffs(items, baseline).length);
-    _message('已儲存 ${item.code} 的修改；按「比對上傳」可先看差異再上傳。');
+    _message(priceChecked ? '已記下 ${item.code} 盤價完成；按「比對上傳」可先看差異再上傳。' : '已儲存 ${item.code} 的修改；按「比對上傳」可先看差異再上傳。');
   }
 
   Future<void> _batchEdit() async {
@@ -1340,6 +1359,8 @@ class _HomeState extends State<Home> {
     return countLines.where((line) {
       if (countDetailFilter == 'incomplete' || countDetailFilter == 'uncounted') {
         if (line.completionLevel >= 4) return false;
+      } else if (countDetailFilter == 'level0') {
+        if (line.completionLevel != 0) return false;
       } else if (countDetailFilter == 'level1') {
         if (line.completionLevel != 1) return false;
       } else if (countDetailFilter == 'level2') {
@@ -1754,14 +1775,13 @@ class _HomeState extends State<Home> {
                               ),
                               const SizedBox(height: 2),
                               Text(
-                                '第1級 ${sheet.levelCount(1)} · 第2級 ${sheet.levelCount(2)} · 第3級 ${sheet.levelCount(3)} · 第4級 ${sheet.levelCount(4)}'
-                                '${sheet.levelCount(0) > 0 ? ' · 無編號 ${sheet.levelCount(0)}' : ''}',
+                                '第0級 ${sheet.levelCount(0)} · 第1級 ${sheet.levelCount(1)} · 第2級 ${sheet.levelCount(2)} · 第3級 ${sheet.levelCount(3)} · 第4級 ${sheet.levelCount(4)}',
                                 style: const TextStyle(fontSize: 12, color: Colors.black54),
                               ),
                               if (sheet.isAuditMode) ...[
                                 const SizedBox(height: 2),
                                 Text(
-                                  '已盤查 ${sheet.auditedCount} 件（第4級資料齊全或人工確認無誤）',
+                                  '已盤查 ${sheet.auditedCount} 件（有照片且本季按過盤價完成）',
                                   style: const TextStyle(fontSize: 12, color: Colors.black54),
                                 ),
                               ],
@@ -1833,14 +1853,13 @@ class _HomeState extends State<Home> {
               ),
               const SizedBox(height: 4),
               Text(
-                '第1級 ${sheet.levelCount(1)} · 第2級 ${sheet.levelCount(2)} · 第3級 ${sheet.levelCount(3)} · 第4級 ${sheet.levelCount(4)}'
-                '${sheet.levelCount(0) > 0 ? ' · 無編號 ${sheet.levelCount(0)}' : ''}',
+                '第0級 ${sheet.levelCount(0)} · 第1級 ${sheet.levelCount(1)} · 第2級 ${sheet.levelCount(2)} · 第3級 ${sheet.levelCount(3)} · 第4級 ${sheet.levelCount(4)}',
                 style: const TextStyle(fontSize: 12, color: Colors.black54),
               ),
               const SizedBox(height: 4),
               Text(
-                '完成度分級：第1級有商品編號；第2級有條碼＋商品編號；第3級有條碼＋商品編號＋照片；第4級所有資料補齊（編號、條碼、照片、品名、型號、採購價、售價、最低售價、購買連結）。進度看第4級件數。'
-                '${sheet.isAuditMode ? '\n外店盤查：已盤查＝資料補齊到第4級，或按過「確認無誤」／改過商品資料；不用填數量' : ''}',
+                '完成度分級：第0級盤價完成（沒有編號）；第1級有商品編號；第2級有條碼＋商品編號；第3級有條碼＋商品編號＋照片；第4級所有資料補齊（編號、條碼、照片、品名、型號、採購價、售價、最低售價、購買連結），第4級完成就等同已盤點。進度看第4級件數。'
+                '${sheet.isAuditMode ? '\n外店盤查：已盤查＝有照片可以對到本季採購價，且本季按過商品頁的「盤價完成」；不用填數量' : ''}',
                 style: const TextStyle(fontSize: 12, color: Colors.black54),
               ),
             ]),
@@ -1858,6 +1877,7 @@ class _HomeState extends State<Home> {
             selected: countDetailFilter == 'incomplete',
             onSelected: (_) => setState(() => countDetailFilter = 'incomplete'),
           ),
+          ChoiceChip(label: Text('第0級 ${countLines.where((one) => one.completionLevel == 0).length}'), selected: countDetailFilter == 'level0', onSelected: (_) => setState(() => countDetailFilter = 'level0')),
           ChoiceChip(label: Text('第1級 ${countLines.where((one) => one.completionLevel == 1).length}'), selected: countDetailFilter == 'level1', onSelected: (_) => setState(() => countDetailFilter = 'level1')),
           ChoiceChip(label: Text('第2級 ${countLines.where((one) => one.completionLevel == 2).length}'), selected: countDetailFilter == 'level2', onSelected: (_) => setState(() => countDetailFilter = 'level2')),
           ChoiceChip(label: Text('第3級 ${countLines.where((one) => one.completionLevel == 3).length}'), selected: countDetailFilter == 'level3', onSelected: (_) => setState(() => countDetailFilter = 'level3')),
@@ -1886,8 +1906,8 @@ class _HomeState extends State<Home> {
                     itemBuilder: (context, index) {
                       final line = shown[index];
                       if (sheet.isAuditMode) {
-                        final atText = line.auditAt > 0
-                            ? '盤查 ${fmtDateTime(line.auditAt)}${line.auditBy.isEmpty ? '' : ' · ${line.auditBy}'}'
+                        final atText = line.priceCheckedAt > 0
+                            ? '盤價完成 ${fmtDateTime(line.priceCheckedAt)}${line.priceCheckedBy.isEmpty ? '' : ' · ${line.priceCheckedBy}'}'
                             : '';
                         return ListTile(
                           dense: true,
@@ -1899,24 +1919,10 @@ class _HomeState extends State<Home> {
                             '${atText.isEmpty ? '' : ' · $atText'}',
                             style: const TextStyle(fontSize: 12),
                           ),
-                          trailing: Row(mainAxisSize: MainAxisSize.min, children: [
-                            Text(
-                              line.audited ? '已盤查' : '未盤查',
-                              style: TextStyle(fontWeight: FontWeight.w600, color: line.audited ? brand : Colors.black45),
-                            ),
-                            const SizedBox(width: 12),
-                            if (line.completionLevel < 4)
-                              SizedBox(
-                                width: 104,
-                                child: savingCountLineId == line.id
-                                    ? const Center(child: SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2)))
-                                    : OutlinedButton(
-                                        onPressed: savingCountLineId == null && editable ? () => _toggleAudited(line) : null,
-                                        child: Text(line.audited ? '取消盤查' : '確認無誤'),
-                                      ),
-                              ),
-                          ]),
-                          onTap: savingCountLineId == null && editable && line.completionLevel < 4 ? () => _toggleAudited(line) : null,
+                          trailing: Text(
+                            line.audited ? '已盤查' : '未盤查',
+                            style: TextStyle(fontWeight: FontWeight.w600, color: line.audited ? brand : Colors.black45),
+                          ),
                         );
                       }
                       final diff = line.diff;

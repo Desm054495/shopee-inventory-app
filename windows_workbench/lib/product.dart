@@ -123,6 +123,8 @@ class StockItem {
     this.priceHistory = const [],
     this.lastCountedQty = -1,
     this.lastCountedAt = 0,
+    this.priceCheckedAt = 0,
+    this.priceCheckedBy = '',
     this.id = '',
   });
 
@@ -161,6 +163,9 @@ class StockItem {
   List<Map<String, dynamic>> priceHistory;
   int lastCountedQty;
   int lastCountedAt;
+  /// 按過「盤價完成」的時間（epoch 毫秒），0 表示還沒按過
+  int priceCheckedAt;
+  String priceCheckedBy;
   String id;
 
   factory StockItem.fromMap(Map<String, dynamic> map) => StockItem(
@@ -190,6 +195,8 @@ class StockItem {
         priceHistory: _historyList(map['priceHistory']),
         lastCountedQty: map['lastCountedQty'] == null ? -1 : _int(map['lastCountedQty']),
         lastCountedAt: _int(map['lastCountedAt']),
+        priceCheckedAt: _int(map['priceCheckedAt']),
+        priceCheckedBy: '${map['priceCheckedBy'] ?? ''}',
         id: '${map['id'] ?? ''}',
       );
 
@@ -223,6 +230,8 @@ class StockItem {
         priceHistory: priceHistory,
         lastCountedQty: lastCountedQty,
         lastCountedAt: lastCountedAt,
+        priceCheckedAt: priceCheckedAt,
+        priceCheckedBy: priceCheckedBy,
         id: id,
       );
 
@@ -252,6 +261,8 @@ class StockItem {
         priceHistory: _historyList(_cell(row, 21)),
         lastCountedQty: _cell(row, 22).isEmpty ? -1 : _int(_cell(row, 22)),
         lastCountedAt: _int(_cell(row, 23)),
+        priceCheckedAt: _int(_cell(row, 25)),
+        priceCheckedBy: _cell(row, 26),
       );
 
   Map<String, dynamic> toJson() => {
@@ -281,6 +292,8 @@ class StockItem {
         'priceHistory': priceHistory,
         'lastCountedQty': lastCountedQty,
         'lastCountedAt': lastCountedAt,
+        'priceCheckedAt': priceCheckedAt,
+        'priceCheckedBy': priceCheckedBy,
         'id': id,
       };
 
@@ -310,6 +323,8 @@ class StockItem {
         lastCountedQty,
         lastCountedAt,
         barcodes.isEmpty || barcodeSources.isEmpty ? '' : jsonEncode(barcodeSources),
+        priceCheckedAt,
+        priceCheckedBy,
       ];
 
   String get display => name.isEmpty ? code : name;
@@ -492,6 +507,8 @@ class StockCountLine {
     this.completionLevel = 0,
     this.completionLevelLabel = '',
     this.missingFields = const [],
+    this.priceCheckedAt = 0,
+    this.priceCheckedBy = '',
   });
 
   final String id;
@@ -511,6 +528,8 @@ class StockCountLine {
   final int completionLevel;
   final String completionLevelLabel;
   final List<String> missingFields;
+  final int priceCheckedAt;
+  final String priceCheckedBy;
 
   factory StockCountLine.fromMap(Map<String, dynamic> map) => StockCountLine(
         id: '${map['id'] ?? ''}',
@@ -530,6 +549,8 @@ class StockCountLine {
         completionLevel: _int(map['completionLevel']),
         completionLevelLabel: '${map['completionLevelLabel'] ?? ''}',
         missingFields: ((map['missingFields'] as List?) ?? const []).map((one) => '$one').toList(),
+        priceCheckedAt: _int(map['priceCheckedAt']),
+        priceCheckedBy: '${map['priceCheckedBy'] ?? ''}',
       );
 
   String get completionLevelBadge => completionLevelLabel.isEmpty ? '第$completionLevel級' : completionLevelLabel;
@@ -618,6 +639,9 @@ List<ItemDiff> computeItemDiffs(List<StockItem> items, List<StockItem> baseline)
       number('售價', base.price, item.price, isPrice: true);
       number('最低售價', base.minPrice, item.minPrice, isPrice: true);
       text('狀態', base.status, item.status);
+      if (base.priceCheckedAt != item.priceCheckedAt) {
+        fields.add(FieldDiff('盤價完成', base.priceCheckedAt > 0 ? '已盤價完成' : '未盤價完成', item.priceCheckedAt > 0 ? '已盤價完成' : '未盤價完成'));
+      }
       final beforeBarcode = base.barcodes.join('、');
       final afterBarcode = item.barcodes.join('、');
       text('條碼', beforeBarcode.isEmpty ? '（沒有）' : beforeBarcode, afterBarcode.isEmpty ? '（沒有）' : afterBarcode);
