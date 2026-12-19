@@ -383,6 +383,7 @@ class StockCountSheet {
     this.isCurrentSeason = false,
     this.progressMode = 'qty',
     Map<int, int>? levelCounts,
+    this.auditedCount = 0,
   }): levelCounts = levelCounts ?? {0: 0, 1: 0, 2: 0, 3: 0, 4: 0};
 
   final String id;
@@ -408,6 +409,8 @@ class StockCountSheet {
   final String progressMode;
   /// 完成度分級件數（0～4 級）；進度看第 4 級（所有資料補齊）
   Map<int, int> levelCounts;
+  /// 外店盤查區已盤查件數：資料補齊到第 4 級，或人工按過確認無誤／改過資料
+  int auditedCount;
 
   bool get isAuditMode => progressMode == 'audit' || zoneFilter == 'external';
 
@@ -440,6 +443,7 @@ class StockCountSheet {
       isCurrentSeason: map['isCurrentSeason'] == true,
       progressMode: '${map['progressMode'] ?? ((map['zoneFilter'] ?? '') == 'external' ? 'audit' : 'qty')}',
       levelCounts: _toLevelCounts(map['levelCounts']),
+      auditedCount: _int(map['auditedCount']),
     );
   }
 
@@ -452,6 +456,7 @@ class StockCountSheet {
     percent = _num(summary['percent'] ?? percent);
     final levelsRaw = summary['levelCounts'];
     if (levelsRaw is Map) levelCounts = _toLevelCounts(levelsRaw);
+    if (summary['auditedCount'] != null) auditedCount = _int(summary['auditedCount']);
   }
 }
 

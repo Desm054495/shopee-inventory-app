@@ -16,7 +16,7 @@ const brand = Color(0xFF246B5E);
 const _secureStorage = FlutterSecureStorage();
 
 /// Windows 作業台版本，發新版時一起改。
-const String appVersion = '0.3.6';
+const String appVersion = '0.3.7';
 
 /// 盤點台手機資料介面：Windows 用員工登入憑證走同一套，不用手機通行碼。
 const String apiBase = 'https://app-api.cubelv.com';
@@ -1758,6 +1758,13 @@ class _HomeState extends State<Home> {
                                 '${sheet.levelCount(0) > 0 ? ' · 無編號 ${sheet.levelCount(0)}' : ''}',
                                 style: const TextStyle(fontSize: 12, color: Colors.black54),
                               ),
+                              if (sheet.isAuditMode) ...[
+                                const SizedBox(height: 2),
+                                Text(
+                                  '已盤查 ${sheet.auditedCount} 件（第4級資料齊全或人工確認無誤）',
+                                  style: const TextStyle(fontSize: 12, color: Colors.black54),
+                                ),
+                              ],
                               const SizedBox(height: 2),
                               Text(
                                 '未補齊 ${sheet.uncounted} 件${sheet.isAuditMode ? '' : ' · 差異 ${sheet.diffCount} 筆'}'
@@ -1821,7 +1828,7 @@ class _HomeState extends State<Home> {
               const SizedBox(height: 8),
               Text(
                 '第4級資料齊全 ${sheet.countedCount} / ${sheet.totalItems}（${_countPercent(sheet.countedCount, sheet.totalItems)}） · 未補齊 ${sheet.uncounted}'
-                '${sheet.isAuditMode ? '' : ' · 差異 ${sheet.diffCount} 筆${sheet.diffCount > 0 ? '，合計 ${sheet.diffTotal > 0 ? '+' : ''}${sheet.diffTotal}' : ''}'}',
+                '${sheet.isAuditMode ? ' · 已盤查 ${countLines.where((one) => one.audited).length}' : ' · 差異 ${sheet.diffCount} 筆${sheet.diffCount > 0 ? '，合計 ${sheet.diffTotal > 0 ? '+' : ''}${sheet.diffTotal}' : ''}'}',
                 style: const TextStyle(fontSize: 15, fontWeight: FontWeight.bold),
               ),
               const SizedBox(height: 4),
@@ -1833,7 +1840,7 @@ class _HomeState extends State<Home> {
               const SizedBox(height: 4),
               Text(
                 '完成度分級：第1級有商品編號；第2級有條碼＋商品編號；第3級有條碼＋商品編號＋照片；第4級所有資料補齊（編號、條碼、照片、品名、型號、採購價、售價、最低售價、購買連結）。進度看第4級件數。'
-                '${sheet.isAuditMode ? '\n外店盤查：核對價錢、條碼、品名與要不要下架；按「確認無誤」或改過商品資料就算已盤查' : ''}',
+                '${sheet.isAuditMode ? '\n外店盤查：已盤查＝資料補齊到第4級，或按過「確認無誤」／改過商品資料；不用填數量' : ''}',
                 style: const TextStyle(fontSize: 12, color: Colors.black54),
               ),
             ]),
@@ -1898,17 +1905,18 @@ class _HomeState extends State<Home> {
                               style: TextStyle(fontWeight: FontWeight.w600, color: line.audited ? brand : Colors.black45),
                             ),
                             const SizedBox(width: 12),
-                            SizedBox(
-                              width: 104,
-                              child: savingCountLineId == line.id
-                                  ? const Center(child: SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2)))
-                                  : OutlinedButton(
-                                      onPressed: savingCountLineId == null && editable ? () => _toggleAudited(line) : null,
-                                      child: Text(line.audited ? '取消盤查' : '確認無誤'),
-                                    ),
-                            ),
+                            if (line.completionLevel < 4)
+                              SizedBox(
+                                width: 104,
+                                child: savingCountLineId == line.id
+                                    ? const Center(child: SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2)))
+                                    : OutlinedButton(
+                                        onPressed: savingCountLineId == null && editable ? () => _toggleAudited(line) : null,
+                                        child: Text(line.audited ? '取消盤查' : '確認無誤'),
+                                      ),
+                              ),
                           ]),
-                          onTap: savingCountLineId == null && editable ? () => _toggleAudited(line) : null,
+                          onTap: savingCountLineId == null && editable && line.completionLevel < 4 ? () => _toggleAudited(line) : null,
                         );
                       }
                       final diff = line.diff;
