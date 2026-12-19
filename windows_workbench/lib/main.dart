@@ -1314,38 +1314,6 @@ class _HomeState extends State<Home> {
     }
   }
 
-  Future<void> _toggleAudited(StockCountLine line) async {
-    final sheet = openCount;
-    if (sheet == null) return;
-    if (sheet.status != '進行中') {
-      _message('這張盤點單目前是「${sheet.status}」，不能再改盤查狀態');
-      return;
-    }
-    final target = !line.audited;
-    setState(() => savingCountLineId = line.id);
-    try {
-      final result = await WorkbenchApi.call({
-        'action': 'markAudited',
-        'countId': sheet.id,
-        'itemId': line.id,
-        'audited': target,
-        'by': 'Windows作業台',
-      });
-      if (result['ok'] != true) throw StateError('${result['error'] ?? '儲存失敗'}');
-      if (!mounted) return;
-      setState(() {
-        line.applyAudited(target, (int.tryParse('${result['auditAt'] ?? ''}') ?? 0), '${result['auditBy'] ?? ''}');
-        final summaryRaw = result['summary'];
-        if (summaryRaw is Map) sheet.applySummary(Map<String, dynamic>.from(summaryRaw));
-      });
-      _message(target ? '已標記盤查：${line.name.isEmpty ? line.code : line.name}' : '已改回未盤查：${line.name.isEmpty ? line.code : line.name}');
-    } catch (e) {
-      _message('儲存失敗：$e');
-    } finally {
-      if (mounted) setState(() => savingCountLineId = null);
-    }
-  }
-
   String _countPercent(int counted, int total) {
     if (total <= 0 || counted <= 0) return '0%';
     final value = counted / total * 100;
