@@ -382,7 +382,8 @@ class StockCountSheet {
     required this.approvedAt,
     this.isCurrentSeason = false,
     this.progressMode = 'qty',
-  });
+    Map<int, int>? levelCounts,
+  }): levelCounts = levelCounts ?? {0: 0, 1: 0, 2: 0, 3: 0, 4: 0};
 
   final String id;
   final String name;
@@ -405,8 +406,12 @@ class StockCountSheet {
   final bool isCurrentSeason;
   /// qty 看實盤數量；audit 是外店盤查區，看有沒有確認盤查過
   final String progressMode;
+  /// 完成度分級件數（0～4 級）；進度看第 4 級（所有資料補齊）
+  Map<int, int> levelCounts;
 
   bool get isAuditMode => progressMode == 'audit' || zoneFilter == 'external';
+
+  int levelCount(int level) => levelCounts[level] ?? 0;
 
   factory StockCountSheet.fromMap(Map<String, dynamic> map) {
     final total = _int(map['totalItems'] ?? map['total']);
@@ -434,6 +439,7 @@ class StockCountSheet {
       approvedAt: _int(map['approvedAt']),
       isCurrentSeason: map['isCurrentSeason'] == true,
       progressMode: '${map['progressMode'] ?? ((map['zoneFilter'] ?? '') == 'external' ? 'audit' : 'qty')}',
+      levelCounts: _toLevelCounts(map['levelCounts']),
     );
   }
 
@@ -444,7 +450,21 @@ class StockCountSheet {
     diffCount = _int(summary['diffCount'] ?? diffCount);
     diffTotal = _num(summary['diffTotal'] ?? diffTotal);
     percent = _num(summary['percent'] ?? percent);
+    final levelsRaw = summary['levelCounts'];
+    if (levelsRaw is Map) levelCounts = _toLevelCounts(levelsRaw);
   }
+}
+
+Map<int, int> _toLevelCounts(Object? raw) {
+  final result = <int, int>{0: 0, 1: 0, 2: 0, 3: 0, 4: 0};
+  if (raw is Map) {
+    for (final entry in raw.entries) {
+      final level = int.tryParse('${entry.key}');
+      if (level == null || level < 0 || level > 4) continue;
+      result[level] = _int(entry.value);
+    }
+  }
+  return result;
 }
 
 /// 盤點單裡的一件商品：系統數量、實盤數量（沒盤是 null）與差異
@@ -464,6 +484,9 @@ class StockCountLine {
     this.auditAt = 0,
     this.auditBy = '',
     this.status = '',
+    this.completionLevel = 0,
+    this.completionLevelLabel = '',
+    this.missingFields = const [],
   });
 
   final String id;
@@ -480,6 +503,9 @@ class StockCountLine {
   int auditAt;
   String auditBy;
   final String status;
+  final int completionLevel;
+  final String completionLevelLabel;
+  final List<String> missingFields;
 
   factory StockCountLine.fromMap(Map<String, dynamic> map) => StockCountLine(
         id: '${map['id'] ?? ''}',
@@ -496,7 +522,13 @@ class StockCountLine {
         auditAt: _int(map['auditAt']),
         auditBy: '${map['auditBy'] ?? ''}',
         status: '${map['status'] ?? ''}',
+        completionLevel: _int(map['completionLevel']),
+        completionLevelLabel: '${map['completionLevelLabel'] ?? ''}',
+        missingFields: ((map['missingFields'] as List?) ?? const []).map((one) => '$one').toList(),
       );
+
+  String get completionLevelBadge => completionLevelLabel.isEmpty ? '第$completionLevel級' : completionLevelLabel;
+  String get missingText => missingFields.isEmpty ? '資料齊全' : '缺 ${missingFields.join('、')}';
 
   void applyCounted(int? qty) {
     countedQty = qty;

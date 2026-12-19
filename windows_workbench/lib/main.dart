@@ -16,7 +16,7 @@ const brand = Color(0xFF246B5E);
 const _secureStorage = FlutterSecureStorage();
 
 /// Windows 作業台版本，發新版時一起改。
-const String appVersion = '0.3.5';
+const String appVersion = '0.3.6';
 
 /// 盤點台手機資料介面：Windows 用員工登入憑證走同一套，不用手機通行碼。
 const String apiBase = 'https://app-api.cubelv.com';
@@ -1338,14 +1338,22 @@ class _HomeState extends State<Home> {
     final keyword = countDetailSearch.trim().toLowerCase();
     final audit = openCount?.isAuditMode == true;
     return countLines.where((line) {
-      if (audit) {
-        if (countDetailFilter == 'uncounted' && line.audited) return false;
-        if (countDetailFilter == 'counted' && !line.audited) return false;
-        if (countDetailFilter == 'diff') return false;
-      } else {
-        if (countDetailFilter == 'uncounted' && line.countedQty != null) return false;
-        if (countDetailFilter == 'counted' && line.countedQty == null) return false;
-        if (countDetailFilter == 'diff' && (line.diff == null || line.diff == 0)) return false;
+      if (countDetailFilter == 'incomplete' || countDetailFilter == 'uncounted') {
+        if (line.completionLevel >= 4) return false;
+      } else if (countDetailFilter == 'level1') {
+        if (line.completionLevel != 1) return false;
+      } else if (countDetailFilter == 'level2') {
+        if (line.completionLevel != 2) return false;
+      } else if (countDetailFilter == 'level3') {
+        if (line.completionLevel != 3) return false;
+      } else if (countDetailFilter == 'level4' || countDetailFilter == 'complete') {
+        if (line.completionLevel < 4) return false;
+      } else if (countDetailFilter == 'diff') {
+        if (audit || line.diff == null || line.diff == 0) return false;
+      } else if (countDetailFilter == 'audited') {
+        if (!line.audited) return false;
+      } else if (countDetailFilter == 'unaudited') {
+        if (line.audited) return false;
       }
       if (keyword.isEmpty) return true;
       return '${line.code} ${line.name} ${line.location} ${line.barcodes.join(' ')}'.toLowerCase().contains(keyword);
@@ -1741,7 +1749,18 @@ class _HomeState extends State<Home> {
                               ]),
                               const SizedBox(height: 6),
                               Text(
-                                '${sheet.isAuditMode ? '未盤查 ${sheet.uncounted} 件' : '未盤 ${sheet.uncounted} 件 · 差異 ${sheet.diffCount} 筆'}'
+                                '第4級資料齊全 ${sheet.countedCount} / ${sheet.totalItems}（${_countPercent(sheet.countedCount, sheet.totalItems)}）',
+                                style: const TextStyle(fontSize: 12, color: Colors.black54),
+                              ),
+                              const SizedBox(height: 2),
+                              Text(
+                                '第1級 ${sheet.levelCount(1)} · 第2級 ${sheet.levelCount(2)} · 第3級 ${sheet.levelCount(3)} · 第4級 ${sheet.levelCount(4)}'
+                                '${sheet.levelCount(0) > 0 ? ' · 無編號 ${sheet.levelCount(0)}' : ''}',
+                                style: const TextStyle(fontSize: 12, color: Colors.black54),
+                              ),
+                              const SizedBox(height: 2),
+                              Text(
+                                '未補齊 ${sheet.uncounted} 件${sheet.isAuditMode ? '' : ' · 差異 ${sheet.diffCount} 筆'}'
                                 '${!sheet.isAuditMode && sheet.diffCount > 0 ? '（合計 ${sheet.diffTotal > 0 ? '+' : ''}${sheet.diffTotal}）' : ''}'
                                 '${sheet.startedAt > 0 ? ' · 開單 ${fmtDateTime(sheet.startedAt)}' : ''}',
                                 style: const TextStyle(fontSize: 12, color: Colors.black54),
@@ -1801,45 +1820,54 @@ class _HomeState extends State<Home> {
               ),
               const SizedBox(height: 8),
               Text(
-                sheet.isAuditMode
-                    ? '已盤查 ${sheet.countedCount} / ${sheet.totalItems}（${_countPercent(sheet.countedCount, sheet.totalItems)}） · 未盤查 ${sheet.uncounted}'
-                    : '已盤 ${sheet.countedCount} / ${sheet.totalItems}（${_countPercent(sheet.countedCount, sheet.totalItems)}） · 未盤 ${sheet.uncounted}'
-                      ' · 差異 ${sheet.diffCount} 筆${sheet.diffCount > 0 ? '，合計 ${sheet.diffTotal > 0 ? '+' : ''}${sheet.diffTotal}' : ''}',
+                '第4級資料齊全 ${sheet.countedCount} / ${sheet.totalItems}（${_countPercent(sheet.countedCount, sheet.totalItems)}） · 未補齊 ${sheet.uncounted}'
+                '${sheet.isAuditMode ? '' : ' · 差異 ${sheet.diffCount} 筆${sheet.diffCount > 0 ? '，合計 ${sheet.diffTotal > 0 ? '+' : ''}${sheet.diffTotal}' : ''}'}',
                 style: const TextStyle(fontSize: 15, fontWeight: FontWeight.bold),
               ),
-              if (sheet.isAuditMode)
-                const Padding(
-                  padding: EdgeInsets.only(top: 4),
-                  child: Text('外店盤查：核對價錢、條碼、品名與要不要下架；按「確認無誤」或改過商品資料就算已盤查',
-                      style: TextStyle(fontSize: 12, color: Colors.black54)),
-                ),
+              const SizedBox(height: 4),
+              Text(
+                '第1級 ${sheet.levelCount(1)} · 第2級 ${sheet.levelCount(2)} · 第3級 ${sheet.levelCount(3)} · 第4級 ${sheet.levelCount(4)}'
+                '${sheet.levelCount(0) > 0 ? ' · 無編號 ${sheet.levelCount(0)}' : ''}',
+                style: const TextStyle(fontSize: 12, color: Colors.black54),
+              ),
+              const SizedBox(height: 4),
+              Text(
+                '完成度分級：第1級有商品編號；第2級有條碼＋商品編號；第3級有條碼＋商品編號＋照片；第4級所有資料補齊（編號、條碼、照片、品名、型號、採購價、售價、最低售價、購買連結）。進度看第4級件數。'
+                '${sheet.isAuditMode ? '\n外店盤查：核對價錢、條碼、品名與要不要下架；按「確認無誤」或改過商品資料就算已盤查' : ''}',
+                style: const TextStyle(fontSize: 12, color: Colors.black54),
+              ),
             ]),
           ),
         ),
         const SizedBox(height: 10),
-        Row(children: [
+        Wrap(spacing: 8, runSpacing: 6, crossAxisAlignment: WrapCrossAlignment.center, children: [
           SizedBox(width: 360, child: TextField(
             onChanged: (value) => setState(() => countDetailSearch = value),
             decoration: const InputDecoration(prefixIcon: Icon(Icons.search), hintText: '搜尋品名、編號、庫位、條碼', border: OutlineInputBorder()),
           )),
-          const SizedBox(width: 12),
           ChoiceChip(label: Text('全部 ${countLines.length}'), selected: countDetailFilter == 'all', onSelected: (_) => setState(() => countDetailFilter = 'all')),
-          const SizedBox(width: 6),
           ChoiceChip(
-            label: Text('${sheet.isAuditMode ? '未盤查' : '未盤'} ${countLines.where((one) => (sheet.isAuditMode ? !one.audited : one.countedQty == null)).length}'),
-            selected: countDetailFilter == 'uncounted',
-            onSelected: (_) => setState(() => countDetailFilter = 'uncounted'),
+            label: Text('未補齊 ${countLines.where((one) => one.completionLevel < 4).length}'),
+            selected: countDetailFilter == 'incomplete',
+            onSelected: (_) => setState(() => countDetailFilter = 'incomplete'),
           ),
-          const SizedBox(width: 6),
-          ChoiceChip(
-            label: Text('${sheet.isAuditMode ? '已盤查' : '已盤'} ${countLines.where((one) => (sheet.isAuditMode ? one.audited : one.countedQty != null)).length}'),
-            selected: countDetailFilter == 'counted',
-            onSelected: (_) => setState(() => countDetailFilter = 'counted'),
-          ),
-          if (!sheet.isAuditMode) ...[
-            const SizedBox(width: 6),
+          ChoiceChip(label: Text('第1級 ${countLines.where((one) => one.completionLevel == 1).length}'), selected: countDetailFilter == 'level1', onSelected: (_) => setState(() => countDetailFilter = 'level1')),
+          ChoiceChip(label: Text('第2級 ${countLines.where((one) => one.completionLevel == 2).length}'), selected: countDetailFilter == 'level2', onSelected: (_) => setState(() => countDetailFilter = 'level2')),
+          ChoiceChip(label: Text('第3級 ${countLines.where((one) => one.completionLevel == 3).length}'), selected: countDetailFilter == 'level3', onSelected: (_) => setState(() => countDetailFilter = 'level3')),
+          ChoiceChip(label: Text('第4級 ${countLines.where((one) => one.completionLevel >= 4).length}'), selected: countDetailFilter == 'level4', onSelected: (_) => setState(() => countDetailFilter = 'level4')),
+          if (sheet.isAuditMode) ...[
+            ChoiceChip(
+              label: Text('已盤查 ${countLines.where((one) => one.audited).length}'),
+              selected: countDetailFilter == 'audited',
+              onSelected: (_) => setState(() => countDetailFilter = 'audited'),
+            ),
+            ChoiceChip(
+              label: Text('未盤查 ${countLines.where((one) => !one.audited).length}'),
+              selected: countDetailFilter == 'unaudited',
+              onSelected: (_) => setState(() => countDetailFilter = 'unaudited'),
+            ),
+          ] else
             ChoiceChip(label: Text('有差異 ${countLines.where((one) => one.diff != null && one.diff != 0).length}'), selected: countDetailFilter == 'diff', onSelected: (_) => setState(() => countDetailFilter = 'diff')),
-          ],
         ]),
         const SizedBox(height: 10),
         Expanded(child: Card(child: countDetailLoading && countLines.isEmpty
@@ -1858,6 +1886,7 @@ class _HomeState extends State<Home> {
                           dense: true,
                           title: Text(line.name.isEmpty ? line.code : line.name, maxLines: 1, overflow: TextOverflow.ellipsis),
                           subtitle: Text(
+                            '${line.completionLevelBadge} ${line.missingText}\n'
                             '${line.code}${line.location.isEmpty ? '' : ' · ${line.location}'}'
                             '${line.status.isNotEmpty && line.status != '正常' ? ' · ${line.status}' : ''}'
                             '${atText.isEmpty ? '' : ' · $atText'}',
@@ -1888,6 +1917,7 @@ class _HomeState extends State<Home> {
                         dense: true,
                         title: Text(line.name.isEmpty ? line.code : line.name, maxLines: 1, overflow: TextOverflow.ellipsis),
                         subtitle: Text(
+                          '${line.completionLevelBadge} ${line.missingText}\n'
                           '${line.code}${line.location.isEmpty ? '' : ' · ${line.location}'}'
                           ' · 系統 ${line.systemQty}${line.countedQty == null ? '' : ' · $diffText'}',
                           style: const TextStyle(fontSize: 12),
