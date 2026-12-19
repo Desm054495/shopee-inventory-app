@@ -1,19 +1,28 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'dart:math';
-import 'dart:typed_data';
 
-import 'package:crypto/crypto.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'product.dart';
+import 'updater.dart';
 
 const brand = Color(0xFF246B5E);
 const _secureStorage = FlutterSecureStorage();
+
+/// Windows 作業台版本，發新版時一起改。
+const String appVersion = '0.3.8';
+
+/// 盤點台手機資料介面：Windows 用員工登入憑證走同一套，不用手機通行碼。
+const String apiBase = 'https://app-api.cubelv.com';
+const String pluginDir = '5c835331cc7f8de0ff031679';
+const String memberId = '6a863eb1024ce0476d61dc';
+final Uri mobileUri = Uri.parse('$apiBase/webhook/$memberId/$pluginDir/mobile');
 
 void main() => runApp(const WorkbenchApp());
 
@@ -33,48 +42,58 @@ class WorkbenchApp extends StatelessWidget {
       );
 }
 
-class LocalAccounts {
-  static const _key = 'workbench_accounts_v1';
+class WorkbenchAuth {
+  static const endpoint = 'https://app-api.cubelv.com/webhook/6a863eb1024ce0476d61dc/5c835331cc7f8de0ff031679/workbench.auth';
+  static const tokenKey = 'workbench_central_session_v1';
 
-  static Future<Map<String, dynamic>> read() async {
-    final raw = await _secureStorage.read(key: _key);
-    if (raw == null) return {};
+  static Future<Map<String, dynamic>> request(Map<String, dynamic> body) async {
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 15);
     try {
-      return Map<String, dynamic>.from(jsonDecode(raw) as Map);
-    } catch (_) {
-      return {};
+      final request = await client.postUrl(Uri.parse(endpoint));
+      request.headers.contentType = ContentType.json;
+      request.write(jsonEncode(body));
+      final response = await request.close().timeout(const Duration(seconds: 25));
+      final raw = await response.transform(utf8.decoder).join();
+      final result = Map<String, dynamic>.from(jsonDecode(raw) as Map);
+      if (response.statusCode >= 500) throw Exception('中央登入服務暫時無法使用，請稍後再試。');
+      return result;
+    } finally {
+      client.close(force: true);
     }
   }
 
-  static Future<void> write(Map<String, dynamic> users) =>
-      _secureStorage.write(key: _key, value: jsonEncode(users));
+  static Future<String?> token() => _secureStorage.read(key: tokenKey);
+  static Future<void> saveToken(String token) => _secureStorage.write(key: tokenKey, value: token);
+  static Future<void> clearToken() => _secureStorage.delete(key: tokenKey);
 
-  static Uint8List _derive(String password, List<int> salt) {
-    final key = utf8.encode(password);
-    var u = Hmac(sha256, key).convert([...salt, 0, 0, 0, 1]).bytes;
-    final output = List<int>.from(u);
-    for (var round = 1; round < 18000; round++) {
-      u = Hmac(sha256, key).convert(u).bytes;
-      for (var i = 0; i < output.length; i++) {
-        output[i] ^= u[i];
-      }
-    }
-    return Uint8List.fromList(output);
+  static Future<Map<String, dynamic>> session([String? existing]) async {
+    final value = existing ?? await token();
+    if (value == null || value.isEmpty) return {'ok': false};
+    return request({'action': 'session', 'token': value});
   }
 
-  static Map<String, String> hash(String password) {
-    final random = Random.secure();
-    final salt = List<int>.generate(16, (_) => random.nextInt(256));
-    return {'salt': base64Encode(salt), 'hash': base64Encode(_derive(password, salt))};
-  }
-
-  static bool verify(String password, Map user) {
-    try {
-      final actual = _derive(password, base64Decode('${user['salt']}'));
-      return base64Encode(actual) == user['hash'];
-    } catch (_) {
-      return false;
+  static Future<void> logout() async {
+    final value = await token();
+    if (value != null && value.isNotEmpty) {
+      try { await request({'action': 'logout', 'token': value}); } catch (_) {}
     }
+    await clearToken();
+  }
+}
+
+/// 打盤點台 mobile 資料介面：帶員工登入憑證，後端驗過就放行。
+class WorkbenchApi {
+  static Future<Map<String, dynamic>> call(Map<String, dynamic> body) async {
+    final token = await WorkbenchAuth.token();
+    if (token == null || token.isEmpty) throw StateError('登入已失效，請重新登入。');
+    final response = await http
+        .post(mobileUri,
+            headers: const {'Content-Type': 'application/json'},
+            body: jsonEncode({...body, 'workbenchToken': token}))
+        .timeout(const Duration(seconds: 120));
+    final decoded = jsonDecode(utf8.decode(response.bodyBytes));
+    if (decoded is! Map) throw StateError('雲端回應格式不對（HTTP ${response.statusCode}）');
+    return Map<String, dynamic>.from(decoded);
   }
 }
 
@@ -87,9 +106,9 @@ class Gate extends StatefulWidget {
 class _GateState extends State<Gate> {
   final accountController = TextEditingController();
   final passwordController = TextEditingController();
-  final nameController = TextEditingController();
-  Map<String, dynamic> users = {};
+  final activationController = TextEditingController();
   bool loading = true;
+  bool activating = false;
   String error = '';
 
   @override
@@ -99,46 +118,62 @@ class _GateState extends State<Gate> {
   }
 
   Future<void> _load() async {
-    users = await LocalAccounts.read();
+    final token = await WorkbenchAuth.token();
+    if (token != null && token.isNotEmpty) {
+      try {
+        final result = await WorkbenchAuth.session(token);
+        if (result['ok'] == true && result['user'] is Map) {
+          _open(Map<String, dynamic>.from(result['user'] as Map));
+          return;
+        }
+      } catch (_) {}
+      if (!mounted) return;
+      setState(() => loading = false);
+      return;
+    }
     if (mounted) setState(() => loading = false);
   }
 
   Future<void> _submit() async {
-    final id = accountController.text.trim().toLowerCase();
-    final password = passwordController.text;
-    if (users.isEmpty) {
-      if (id.isEmpty || nameController.text.trim().isEmpty || password.length < 10) {
-        setState(() => error = '首次設定管理員，請填帳號、姓名，並使用至少 10 字元密碼。');
+    setState(() { loading = true; error = ''; });
+    try {
+      final username = accountController.text.trim().toLowerCase();
+      final result = activating
+          ? await WorkbenchAuth.request({
+              'action': 'activate', 'username': username,
+              'code': activationController.text.trim(), 'password': passwordController.text,
+            })
+          : await WorkbenchAuth.request({
+              'action': 'login', 'username': username, 'password': passwordController.text,
+            });
+      if (result['ok'] != true) {
+        setState(() { error = '${result['error'] ?? (activating ? '啟用失敗，請確認帳號與設定碼。' : '帳號或密碼不正確，或帳號已停用。')}'; loading = false; });
         return;
       }
-      users[id] = {
-        'name': nameController.text.trim(),
-        'role': 'admin',
-        'enabled': true,
-        ...LocalAccounts.hash(password),
-      };
-      await LocalAccounts.write(users);
-      _open(id);
-      return;
+      if (activating) {
+        setState(() { activating = false; passwordController.clear(); activationController.clear(); error = '密碼已設定，請登入。'; loading = false; });
+        return;
+      }
+      final token = '${result['token'] ?? ''}';
+      final user = Map<String, dynamic>.from(result['user'] as Map);
+      if (token.isEmpty) throw Exception('登入服務沒有回傳登入憑證。');
+      await WorkbenchAuth.saveToken(token);
+      _open(user);
+    } catch (e) {
+      if (mounted) setState(() { error = e.toString().replaceFirst('Exception: ', ''); loading = false; });
     }
-    final record = users[id];
-    if (record is! Map || record['enabled'] != true || !LocalAccounts.verify(password, record)) {
-      setState(() => error = '帳號或密碼不正確，或帳號已停用。');
-      return;
-    }
-    _open(id);
   }
 
-  void _open(String id) {
+  void _open(Map<String, dynamic> user) {
+    final account = <String, dynamic>{'name': user['displayName'] ?? user['username'] ?? '', 'role': 'staff', 'enabled': true};
     Navigator.of(context).pushReplacement(MaterialPageRoute(
-      builder: (_) => Home(accountId: id, account: Map<String, dynamic>.from(users[id] as Map)),
+      builder: (_) => Home(accountId: '${user['username'] ?? ''}', account: account),
     ));
   }
 
   @override
   Widget build(BuildContext context) {
     if (loading) return const Scaffold(body: Center(child: CircularProgressIndicator()));
-    final firstRun = users.isEmpty;
     return Scaffold(
       body: Center(
         child: ConstrainedBox(
@@ -149,27 +184,26 @@ class _GateState extends State<Gate> {
               child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
                 const Icon(Icons.inventory_2_outlined, size: 48, color: brand),
                 const SizedBox(height: 12),
-                Text(firstRun ? '建立本機管理員' : '登入商品作業台', textAlign: TextAlign.center,
-                    style: Theme.of(context).textTheme.headlineSmall),
+                Text(activating ? '設定員工帳號' : '登入商品作業台', textAlign: TextAlign.center, style: Theme.of(context).textTheme.headlineSmall),
                 const SizedBox(height: 8),
-                const Text('獨立 Windows 桌面程式 · 帳號資料保存在此 Windows 使用者的安全儲存區', textAlign: TextAlign.center),
+                const Text('由公司管理者授權；登入後可下載最新商品庫、比對修改並上傳。', textAlign: TextAlign.center),
                 const SizedBox(height: 24),
-                if (firstRun) ...[
-                  TextField(controller: nameController, decoration: const InputDecoration(labelText: '管理員姓名', border: OutlineInputBorder())),
+                TextField(controller: accountController, enabled: !loading, decoration: const InputDecoration(labelText: '帳號（Email）', border: OutlineInputBorder())),
+                if (activating) ...[
                   const SizedBox(height: 12),
+                  TextField(controller: activationController, enabled: !loading, decoration: const InputDecoration(labelText: '一次性設定碼', border: OutlineInputBorder())),
                 ],
-                TextField(controller: accountController, decoration: const InputDecoration(labelText: '帳號（Email）', border: OutlineInputBorder())),
                 const SizedBox(height: 12),
-                TextField(controller: passwordController, obscureText: true,
-                    decoration: const InputDecoration(labelText: '密碼', border: OutlineInputBorder()), onSubmitted: (_) => _submit()),
-                if (error.isNotEmpty) Padding(padding: const EdgeInsets.only(top: 12), child: Text(error, style: const TextStyle(color: Colors.red))),
+                TextField(controller: passwordController, enabled: !loading, obscureText: true,
+                    decoration: InputDecoration(labelText: activating ? '自行設定密碼（至少 10 字元）' : '密碼', border: const OutlineInputBorder()), onSubmitted: (_) => _submit()),
+                if (error.isNotEmpty) Padding(padding: const EdgeInsets.only(top: 12), child: Text(error, style: TextStyle(color: error == '密碼已設定，請登入。' ? brand : Colors.red))),
                 const SizedBox(height: 18),
-                FilledButton(onPressed: _submit, child: Text(firstRun ? '建立管理員並登入' : '登入')),
-                if (firstRun) const Padding(
-                  padding: EdgeInsets.only(top: 12),
-                  child: Text('僅供本機試用：首次啟動者會成為本機管理員；尚未連接中央授權服務。',
-                      style: TextStyle(fontSize: 12, color: Colors.deepOrange), textAlign: TextAlign.center),
-                ),
+                FilledButton(onPressed: loading ? null : _submit, child: Text(loading ? '連線中…' : activating ? '設定密碼' : '登入')),
+                TextButton(onPressed: loading ? null : () => setState(() { activating = !activating; error = ''; }),
+                    child: Text(activating ? '返回登入' : '第一次使用？輸入管理者提供的設定碼')),
+                const SizedBox(height: 8),
+                Text('版本 $appVersion · 登入後會自動檢查更新',
+                    textAlign: TextAlign.center, style: TextStyle(color: Colors.grey[600], fontSize: 12)),
               ]),
             ),
           ),
@@ -189,88 +223,510 @@ class Home extends StatefulWidget {
 
 class _HomeState extends State<Home> {
   int page = 0;
-  String notice = '尚未載入商品檔；可先匯入 CSV 商品清單。';
-  List<Product> products = [];
+  String notice = '請先下載最新商品庫資料。';
+  List<StockItem> items = [];
+  List<StockItem> baseline = [];
+  String sourcePlatform = 'CubeLV 盤點台';
+  String sourceDatabase = '';
+  int? loadedAt;
+  int? sourceGeneratedAt;
+  bool ready = false;
+  bool busy = false;
+  int pendingCount = 0;
   final selected = <String>{};
   final search = TextEditingController();
-  String get _productKey => 'workbench_products_v1_${widget.accountId}';
-  String get _auditKey => 'workbench_audit_v1_${widget.accountId}';
+  List<SelectionCard> cards = [];
+  bool cardsLoading = false;
+  String cardsNotice = '';
+
+  // 盤點單分頁：清單、明細與填實盤數量（跟手機 App 共用同一套雲端資料）
+  List<StockCountSheet> countSheets = [];
+  bool countsLoading = false;
+  String countsNotice = '';
+  String countsSeason = '';
+  StockCountSheet? openCount;
+  List<StockCountLine> countLines = [];
+  bool countDetailLoading = false;
+  String countDetailNotice = '';
+  String countDetailSearch = '';
+  String countDetailFilter = 'all';
+  String? savingCountLineId;
+  Timer? _sessionTimer;
+  bool _sessionCheckRunning = false;
+  bool _checkingUpdate = false;
+  bool _downloading = false;
+  double _downloadProgress = 0;
+  WorkbenchUpdateInfo? _latest;
+  bool _updateAvailable = false;
+  String _updateMessage = '尚未檢查更新。';
+
+  // 現場建檔表單
+  final createBarcode = TextEditingController();
+  final createName = TextEditingController();
+  final createModel = TextEditingController();
+  final createLocation = TextEditingController();
+  final createCost = TextEditingController();
+  final createPrice = TextEditingController();
+  final createNote = TextEditingController();
+  final createBuyUrl = TextEditingController();
+  final createSource = TextEditingController();
+  List<String> createPhotos = [];
+
+  // 綁條碼表單
+  final bindCode = TextEditingController();
+  final bindBarcode = TextEditingController();
+  final bindSource = TextEditingController();
+
+  String get _itemsKey => 'workbench_stock_items_v1_${widget.accountId}';
+  String get _baselineKey => 'workbench_stock_baseline_v1_${widget.accountId}';
+  String get _platformKey => 'workbench_master_platform_v1_${widget.accountId}';
+  String get _databaseKey => 'workbench_master_database_v1_${widget.accountId}';
+  String get _loadedKey => 'workbench_master_loaded_v1_${widget.accountId}';
+  String get _generatedKey => 'workbench_master_generated_v1_${widget.accountId}';
 
   @override
   void initState() {
     super.initState();
     _loadLocal();
+    _sessionTimer = Timer.periodic(const Duration(minutes: 1), (_) => _checkCentralSession());
+    WidgetsBinding.instance.addPostFrameCallback((_) => _checkUpdate(silent: true));
   }
 
-  Future<void> _loadLocal() async {
-    final prefs = await SharedPreferences.getInstance();
-    final raw = prefs.getString(_productKey);
-    if (raw != null) {
-      try {
-        products = (jsonDecode(raw) as List)
-            .map((row) => Product(Map<String, String>.from(row as Map)))
-            .toList();
-      } catch (_) {
-        products = [];
+  @override
+  void dispose() {
+    _sessionTimer?.cancel();
+    search.dispose();
+    createBarcode.dispose();
+    createName.dispose();
+    createModel.dispose();
+    createLocation.dispose();
+    createCost.dispose();
+    createPrice.dispose();
+    createNote.dispose();
+    createBuyUrl.dispose();
+    createSource.dispose();
+    bindCode.dispose();
+    bindBarcode.dispose();
+    bindSource.dispose();
+    super.dispose();
+  }
+
+  Future<void> _checkCentralSession() async {
+    if (_sessionCheckRunning || !mounted) return;
+    _sessionCheckRunning = true;
+    try {
+      final result = await WorkbenchAuth.session();
+      if (result['ok'] != true && mounted) {
+        await WorkbenchAuth.clearToken();
+        Navigator.of(context).pushAndRemoveUntil(MaterialPageRoute(builder: (_) => const Gate()), (_) => false);
       }
+    } catch (_) {} finally {
+      _sessionCheckRunning = false;
     }
-    if (mounted) setState(() {});
-  }
-
-  Future<void> _save() async {
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setString(_productKey, jsonEncode(products.map((product) => product.values).toList()));
-  }
-
-  Future<void> _audit(String action, String detail) async {
-    final prefs = await SharedPreferences.getInstance();
-    final entries = prefs.getStringList(_auditKey) ?? <String>[];
-    entries.add(encodeAuditEntry(DateTime.now(), '${widget.account['name']} (${widget.accountId})', action, detail));
-    if (entries.length > 500) entries.removeRange(0, entries.length - 500);
-    await prefs.setStringList(_auditKey, entries);
   }
 
   void _message(String text) {
     if (!mounted) return;
     setState(() => notice = text);
-    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text), duration: const Duration(seconds: 3)));
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text), duration: const Duration(seconds: 4)));
   }
 
-  Future<void> _import() async {
-    final result = await FilePicker.platform.pickFiles(type: FileType.custom, allowedExtensions: ['csv'], withData: true);
-    if (result == null || result.files.single.bytes == null) return;
+  Future<void> _checkUpdate({bool silent = false}) async {
+    if (_checkingUpdate || !mounted) return;
+    setState(() { _checkingUpdate = true; if (!silent) _updateMessage = '正在檢查更新…'; });
     try {
-      final content = utf8.decode(result.files.single.bytes!, allowMalformed: true);
-      final imported = parseProductCsv(content);
+      final latest = await WorkbenchUpdater.checkLatest();
+      final installer = latest.installer;
+      final hasNew = WorkbenchUpdater.compare(latest.version, WorkbenchUpdater.currentVersion) > 0 && installer != null;
+      if (!mounted) return;
       setState(() {
-        products = imported;
-        selected.clear();
+        _latest = latest;
+        _updateAvailable = hasNew;
+        _updateMessage = hasNew
+            ? '發現新版 ${latest.version}（目前 ${WorkbenchUpdater.currentVersion}），可一鍵下載安裝。'
+            : '目前已是最新版（${WorkbenchUpdater.currentVersion}，最新 ${latest.version}）。';
       });
-      await _save();
-      await _audit('匯入 CSV', '${imported.length} 筆商品');
-      _message('已匯入 ${imported.length} 筆商品；目前保存在此 Windows 使用者的資料區。');
-    } catch (error) {
-      _message('匯入失敗：$error');
+      if (hasNew) _promptUpdate();
+      else if (!silent) _message('目前已是最新版。');
+    } catch (e) {
+      if (!mounted) return;
+      final msg = e.toString().replaceFirst('Exception: ', '');
+      setState(() => _updateMessage = '檢查更新失敗：$msg');
+      if (!silent) _message('檢查更新失敗：$msg');
+    } finally {
+      if (mounted) setState(() => _checkingUpdate = false);
     }
   }
 
-  Future<void> _export() async {
-    if (products.isEmpty) {
-      _message('沒有可匯出的商品');
+  Future<void> _promptUpdate() async {
+    final latest = _latest;
+    final installer = latest?.installer;
+    if (latest == null || installer == null) return;
+    final sizeText = installer.size > 0 ? '（約 ${(installer.size / 1024 / 1024).toStringAsFixed(1)} MB）' : '';
+    final notes = latest.notes.trim();
+    final shownNotes = notes.length > 1200 ? '${notes.substring(0, 1200)}…' : notes;
+    final action = await showDialog<String>(
+      context: context,
+      barrierDismissible: false,
+      builder: (context) => AlertDialog(
+        title: Text('發現新版 ${latest.version}'),
+        content: SizedBox(width: 560, child: SingleChildScrollView(child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: [
+            Text('目前版本：${WorkbenchUpdater.currentVersion}；最新版本：${latest.version}。'),
+            const SizedBox(height: 8),
+            Text('安裝檔：${installer.name}$sizeText'),
+            if (shownNotes.isNotEmpty) ...[
+              const SizedBox(height: 12),
+              const Text('版本說明：', style: TextStyle(fontWeight: FontWeight.bold)),
+              const SizedBox(height: 4),
+              SelectableText(shownNotes),
+            ],
+            const SizedBox(height: 12),
+            const Text('更新前建議先按「比對上傳」把修改同步上去。安裝時會覆蓋舊版，本機已下載的商品資料會保留。'),
+          ],
+        ))),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context, 'later'), child: const Text('稍後')),
+          TextButton(onPressed: () => Navigator.pop(context, 'page'), child: const Text('看版本頁')),
+          FilledButton(onPressed: () => Navigator.pop(context, 'update'), child: const Text('一鍵下載安裝')),
+        ],
+      ),
+    );
+    if (action == 'page') await WorkbenchUpdater.openReleasesPage();
+    if (action == 'update') await _downloadAndInstall();
+  }
+
+  Future<void> _downloadAndInstall() async {
+    final installer = _latest?.installer;
+    if (installer == null || _downloading) return;
+    setState(() { _downloading = true; _downloadProgress = 0; });
+    try {
+      final path = await WorkbenchUpdater.download(installer, onProgress: (received, total) {
+        if (mounted && total > 0) setState(() => _downloadProgress = received / total);
+      });
+      if (!mounted) return;
+      setState(() { _downloading = false; _downloadProgress = 0; });
+      final go = await showDialog<bool>(
+        context: context,
+        barrierDismissible: false,
+        builder: (context) => AlertDialog(
+          title: const Text('下載完成，開始安裝'),
+          content: Text('安裝檔已下載：${installer.name}\n按下「開始安裝」會關閉作業台並啟動安裝程式，請跟著安裝精靈完成覆蓋安裝。'),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('稍後自己裝')),
+            FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('開始安裝')),
+          ],
+        ),
+      );
+      if (go == true) await WorkbenchUpdater.launchInstaller(path);
+      else _message('安裝檔已下載，稍後可手動執行安裝。');
+    } catch (e) {
+      if (!mounted) return;
+      setState(() { _downloading = false; _downloadProgress = 0; });
+      _message('下載失敗：${e.toString().replaceFirst('Exception: ', '')}');
+    }
+  }
+
+  Future<void> _loadLocal() async {
+    final prefs = await SharedPreferences.getInstance();
+    try {
+      final raw = prefs.getString(_itemsKey);
+      final rawBase = prefs.getString(_baselineKey);
+      if (raw != null && raw.isNotEmpty) {
+        items = (jsonDecode(raw) as List)
+            .map((row) => StockItem.fromMap(Map<String, dynamic>.from(row as Map)))
+            .where((item) => item.code.isNotEmpty)
+            .toList();
+      }
+      if (rawBase != null && rawBase.isNotEmpty) {
+        baseline = (jsonDecode(rawBase) as List)
+            .map((row) => StockItem.fromMap(Map<String, dynamic>.from(row as Map)))
+            .where((item) => item.code.isNotEmpty)
+            .toList();
+      }
+      sourcePlatform = prefs.getString(_platformKey) ?? sourcePlatform;
+      sourceDatabase = prefs.getString(_databaseKey) ?? '';
+      loadedAt = prefs.getInt(_loadedKey);
+      sourceGeneratedAt = prefs.getInt(_generatedKey);
+      ready = items.isNotEmpty;
+      pendingCount = computeItemDiffs(items, baseline).length;
+      if (ready) notice = '已載入本機保存的 ${items.length} 筆商品；可離線查詢，連線後再下載最新。';
+    } catch (_) {}
+    if (mounted) setState(() {});
+    if (ready) _loadCards();
+  }
+
+  Future<void> _saveLocal() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_itemsKey, jsonEncode(items.map((item) => item.toJson()).toList()));
+    await prefs.setString(_baselineKey, jsonEncode(baseline.map((item) => item.toJson()).toList()));
+    await prefs.setString(_platformKey, sourcePlatform);
+    await prefs.setString(_databaseKey, sourceDatabase);
+    if (loadedAt != null) await prefs.setInt(_loadedKey, loadedAt!);
+    if (sourceGeneratedAt != null) await prefs.setInt(_generatedKey, sourceGeneratedAt!);
+  }
+
+  Future<void> _download() async {
+    if (busy) return;
+    if (ready) {
+      final localOnly = items.where((item) => item.isLocalOnly).length;
+      final localPhotos = items.fold<int>(0, (sum, item) => sum + item.photosLocal.length);
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (dialogContext) => AlertDialog(
+          title: const Text('重新下載商品資料'),
+          content: Text(localOnly > 0 || localPhotos > 0
+              ? '這台電腦還有 $localOnly 筆新商品、$localPhotos 張照片還沒上傳。重新下載會蓋掉這些，先按「比對上傳」同步完再下載。\n\n確定還是要下載嗎？'
+              : '下載完成會取代這台電腦的商品資料，還沒上傳的修改會不見，確定要繼續嗎？'),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(dialogContext, false), child: const Text('取消')),
+            FilledButton(onPressed: () => Navigator.pop(dialogContext, true), child: const Text('繼續下載')),
+          ],
+        ),
+      );
+      if (confirmed != true) return;
+    }
+    setState(() { busy = true; notice = '正在從盤點台下載最新商品…'; });
+    try {
+      final result = await WorkbenchApi.call({'action': 'export'});
+      if (result['ok'] != true) throw StateError('${result['error'] ?? '下載失敗'}');
+      final rows = (result['rows'] as List?) ?? <dynamic>[];
+      final downloaded = rows
+          .map((row) => StockItem.fromRow((row as List).cast<Object?>()))
+          .where((item) => item.code.isNotEmpty)
+          .toList();
+      if (downloaded.isEmpty) throw StateError('雲端目前沒有商品資料');
+      final sourceRaw = result['source'];
+      final source = sourceRaw is Map ? Map<String, dynamic>.from(sourceRaw) : <String, dynamic>{};
+      final now = DateTime.now().millisecondsSinceEpoch;
+      sourcePlatform = '${source['platform'] ?? 'CubeLV 盤點台'}';
+      sourceDatabase = '${source['database'] ?? ''}';
+      loadedAt = now;
+      final generated = int.tryParse('${source['generatedAt'] ?? result['generatedAt'] ?? now}') ?? now;
+      sourceGeneratedAt = generated;
+      items = downloaded;
+      baseline = downloaded.map((item) => StockItem.fromMap(Map<String, dynamic>.from(item.toJson()))).toList();
+      selected.clear();
+      ready = true;
+      pendingCount = 0;
+      await _saveLocal();
+      _message('已從「$sourcePlatform${sourceDatabase.isEmpty ? '' : ' · $sourceDatabase'}」下載 ${downloaded.length} 筆商品。');
+      _loadCards();
+    } catch (e) {
+      _message('下載失敗，原有資料未更動：$e');
+    } finally {
+      if (mounted) setState(() => busy = false);
+    }
+  }
+
+  StockItem? _find(String input) => findProduct(items, input);
+
+  Future<void> _editItem(StockItem item) async {
+    final name = TextEditingController(text: item.name);
+    final model = TextEditingController(text: item.model);
+    final keywords = TextEditingController(text: item.keywords);
+    final brand = TextEditingController(text: item.brandName);
+    final zone = TextEditingController(text: item.stockZone);
+    final location = TextEditingController(text: item.location);
+    final qty = TextEditingController(text: '${item.systemQty}');
+    final cost = TextEditingController(text: item.cost == 0 ? '' : '${item.cost}');
+    final price = TextEditingController(text: item.price == 0 ? '' : '${item.price}');
+    final minPrice = TextEditingController(text: item.minPrice == 0 ? '' : '${item.minPrice}');
+    final status = TextEditingController(text: item.status);
+    final barcodeGroups = barcodeEntriesOf(item)
+        .map((entry) => (
+              source: TextEditingController(text: entry.source),
+              barcode: TextEditingController(text: entry.barcode),
+            ))
+        .toList();
+    final note = TextEditingController(text: item.note);
+    final buyUrl = TextEditingController(text: item.buyUrl);
+    final shopee = ValueNotifier<bool>(item.shopeeListed);
+    final ruten = ValueNotifier<bool>(item.rutenListed);
+    final ok = await showDialog<dynamic>(
+      context: context,
+      builder: (dialogContext) => StatefulBuilder(builder: (context, updateDialog) => AlertDialog(
+        title: Text('編輯 ${item.code}'),
+        content: SizedBox(width: 560, child: SingleChildScrollView(child: Column(children: [
+          TextField(controller: name, decoration: const InputDecoration(labelText: '品名', border: OutlineInputBorder())),
+          const SizedBox(height: 8),
+          Row(children: [
+            Expanded(child: TextField(controller: model, decoration: const InputDecoration(labelText: '型號', border: OutlineInputBorder()))),
+            const SizedBox(width: 8),
+            Expanded(child: TextField(controller: brand, decoration: const InputDecoration(labelText: '廠牌', border: OutlineInputBorder()))),
+          ]),
+          const SizedBox(height: 8),
+          TextField(controller: keywords, decoration: const InputDecoration(labelText: '關鍵詞', border: OutlineInputBorder())),
+          const SizedBox(height: 8),
+          Row(children: [
+            Expanded(child: TextField(controller: zone, decoration: const InputDecoration(labelText: '庫存區', border: OutlineInputBorder()))),
+            const SizedBox(width: 8),
+            Expanded(child: TextField(controller: location, decoration: const InputDecoration(labelText: '庫存位置', border: OutlineInputBorder()))),
+          ]),
+          const SizedBox(height: 8),
+          Row(children: [
+            Expanded(child: TextField(controller: qty, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: '系統庫存', border: OutlineInputBorder()))),
+            const SizedBox(width: 8),
+            Expanded(child: TextField(controller: cost, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: '採購價', border: OutlineInputBorder()))),
+          ]),
+          const SizedBox(height: 8),
+          Row(children: [
+            Expanded(child: TextField(controller: price, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: '售價', border: OutlineInputBorder()))),
+            const SizedBox(width: 8),
+            Expanded(child: TextField(controller: minPrice, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: '最低售價', border: OutlineInputBorder()))),
+          ]),
+          const SizedBox(height: 8),
+          Row(children: [
+            Expanded(child: TextField(controller: status, decoration: const InputDecoration(labelText: '狀態', border: OutlineInputBorder()))),
+            ValueListenableBuilder<bool>(
+              valueListenable: shopee,
+              builder: (_, value, __) => Row(mainAxisSize: MainAxisSize.min, children: [
+                Checkbox(value: value, onChanged: (next) => updateDialog(() => shopee.value = next == true)),
+                const Text('蝦皮'),
+              ]),
+            ),
+            ValueListenableBuilder<bool>(
+              valueListenable: ruten,
+              builder: (_, value, __) => Row(mainAxisSize: MainAxisSize.min, children: [
+                Checkbox(value: value, onChanged: (next) => updateDialog(() => ruten.value = next == true)),
+                const Text('露天'),
+              ]),
+            ),
+          ]),
+          const SizedBox(height: 8),
+          Align(
+            alignment: Alignment.centerLeft,
+            child: Text('進貨來源條碼', style: TextStyle(fontWeight: FontWeight.w600)),
+          ),
+          const SizedBox(height: 6),
+          for (var index = 0; index < barcodeGroups.length; index++)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 8),
+              child: Row(children: [
+                Expanded(
+                  child: TextField(
+                    controller: barcodeGroups[index].source,
+                    decoration: InputDecoration(
+                      labelText: barcodeGroups.length > 1 ? '來源店家 ${index + 1}' : '來源店家',
+                      hintText: '例如 泉友五金',
+                      border: const OutlineInputBorder(),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: TextField(
+                    controller: barcodeGroups[index].barcode,
+                    decoration: InputDecoration(
+                      labelText: barcodeGroups.length > 1 ? '店家條碼 ${index + 1}' : '店家條碼',
+                      border: const OutlineInputBorder(),
+                    ),
+                  ),
+                ),
+                if (barcodeGroups.length > 1)
+                  IconButton(
+                    tooltip: '移除這組',
+                    onPressed: () {
+                      updateDialog(() => barcodeGroups.removeAt(index));
+                    },
+                    icon: const Icon(Icons.delete_outline),
+                  ),
+              ]),
+            ),
+          Align(
+            alignment: Alignment.centerLeft,
+            child: OutlinedButton.icon(
+              onPressed: () => updateDialog(() {
+                barcodeGroups.add((
+                  source: TextEditingController(),
+                  barcode: TextEditingController(),
+                ));
+              }),
+              icon: const Icon(Icons.add),
+              label: const Text('新增來源店家'),
+            ),
+          ),
+          const SizedBox(height: 8),
+          TextField(controller: note, decoration: const InputDecoration(labelText: '備註', border: OutlineInputBorder())),
+          const SizedBox(height: 8),
+          TextField(controller: buyUrl, decoration: const InputDecoration(labelText: '購買網址', border: OutlineInputBorder())),
+          const SizedBox(height: 8),
+          Align(alignment: Alignment.centerLeft, child: Text('照片：雲端 ${item.photos.length} 張 · 待上傳 ${item.photosLocal.length} 張')),
+          const SizedBox(height: 4),
+          Wrap(spacing: 8, children: [
+            OutlinedButton.icon(onPressed: () => Navigator.pop(dialogContext, 'photos'), icon: const Icon(Icons.add_photo_alternate_outlined), label: const Text('選擇照片')),
+            if (item.photosLocal.isNotEmpty)
+              TextButton(onPressed: () => Navigator.pop(dialogContext, 'clear-photos'), child: const Text('清除待上傳照片')),
+          ]),
+          const SizedBox(height: 8),
+          Align(
+            alignment: Alignment.centerLeft,
+            child: OutlinedButton.icon(
+              onPressed: () => Navigator.pop(dialogContext, 'price-checked'),
+              icon: const Icon(Icons.price_check),
+              label: Text(item.priceCheckedAt > 0 ? '已盤價完成（再按更新時間並儲存）' : '盤價完成'),
+            ),
+          ),
+          if (item.priceCheckedAt > 0)
+            Align(
+              alignment: Alignment.centerLeft,
+              child: Text('盤價完成：${fmtDateTime(item.priceCheckedAt)}${item.priceCheckedBy.isEmpty ? '' : ' · ${item.priceCheckedBy}'}', style: const TextStyle(fontSize: 12, color: Colors.black54)),
+            ),
+        ]))),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(dialogContext, false), child: const Text('取消')),
+          FilledButton(onPressed: () => Navigator.pop(dialogContext, true), child: const Text('儲存')),
+        ],
+      )),
+    );
+    if (ok == 'photos') {
+      final picked = await FilePicker.platform.pickFiles(type: FileType.image, allowMultiple: true);
+      if (picked != null) {
+        final paths = picked.files.map((file) => file.path ?? '').where((path) => path.isNotEmpty).toList();
+        if (paths.isNotEmpty) {
+          item.photosLocal = [...item.photosLocal, ...paths];
+          await _saveLocal();
+          if (mounted) setState(() => pendingCount = computeItemDiffs(items, baseline).length);
+          _message('已加入 ${paths.length} 張待上傳照片。');
+        }
+      }
       return;
     }
-    final path = await FilePicker.platform.saveFile(
-      dialogTitle: '匯出商品 CSV', fileName: '商品主檔.csv', type: FileType.custom, allowedExtensions: ['csv'],
-    );
-    if (path == null) return;
-    try {
-      final output = path.toLowerCase().endsWith('.csv') ? path : '$path.csv';
-      await File(output).writeAsBytes(utf8.encode(encodeProductCsv(products)));
-      await _audit('匯出 CSV', '${products.length} 筆商品');
-      _message('商品 CSV 已匯出。');
-    } catch (error) {
-      _message('匯出失敗：$error');
+    if (ok == 'clear-photos') {
+      item.photosLocal = [];
+      await _saveLocal();
+      if (mounted) setState(() => pendingCount = computeItemDiffs(items, baseline).length);
+      return;
     }
+    final priceChecked = ok == 'price-checked';
+    if (ok != true && !priceChecked) return;
+    final mergedBarcodes = mergeBarcodeEntries(barcodeGroups
+        .map((group) => BarcodeEntry(barcode: group.barcode.text, source: group.source.text)));
+    item
+      ..name = name.text.trim()
+      ..model = model.text.trim()
+      ..keywords = keywords.text.trim()
+      ..brandName = brand.text.trim()
+      ..stockZone = zone.text.trim()
+      ..location = location.text.trim()
+      ..systemQty = int.tryParse(qty.text.trim()) ?? item.systemQty
+      ..cost = double.tryParse(cost.text.trim()) ?? 0
+      ..price = double.tryParse(price.text.trim()) ?? 0
+      ..minPrice = double.tryParse(minPrice.text.trim()) ?? 0
+      ..status = status.text.trim().isEmpty ? '正常' : status.text.trim()
+      ..barcodes = mergedBarcodes.barcodes
+      ..note = note.text.trim()
+      ..buyUrl = buyUrl.text.trim()
+      ..shopeeListed = shopee.value
+      ..rutenListed = ruten.value
+      ..barcodeSources = mergedBarcodes.sources;
+    if (priceChecked) {
+      item.priceCheckedAt = DateTime.now().millisecondsSinceEpoch;
+      item.priceCheckedBy = 'Windows作業台';
+    }
+    await _saveLocal();
+    if (mounted) setState(() => pendingCount = computeItemDiffs(items, baseline).length);
+    _message(priceChecked ? '已記下 ${item.code} 盤價完成；按「比對上傳」可先看差異再上傳。' : '已儲存 ${item.code} 的修改；按「比對上傳」可先看差異再上傳。');
   }
 
   Future<void> _batchEdit() async {
@@ -278,7 +734,8 @@ class _HomeState extends State<Home> {
       _message('請先勾選要批次修改的商品');
       return;
     }
-    var field = productCsvHeaders[5];
+    const options = ['庫存位置', '狀態', '系統庫存', '採購價', '售價', '最低售價'];
+    var field = options[0];
     final value = TextEditingController();
     final ok = await showDialog<bool>(
       context: context,
@@ -287,10 +744,11 @@ class _HomeState extends State<Home> {
         content: Column(mainAxisSize: MainAxisSize.min, children: [
           DropdownButtonFormField<String>(
             initialValue: field,
-            items: productCsvHeaders.map((header) => DropdownMenuItem(value: header, child: Text(header))).toList(),
-            onChanged: (value) { if (value != null) updateDialog(() => field = value); },
+            items: options.map((entry) => DropdownMenuItem(value: entry, child: Text(entry))).toList(),
+            onChanged: (next) { if (next != null) updateDialog(() => field = next); },
           ),
-          TextField(controller: value, decoration: const InputDecoration(labelText: '套用值（留空會清空欄位）')),
+          const SizedBox(height: 8),
+          TextField(controller: value, decoration: const InputDecoration(labelText: '套用值', border: OutlineInputBorder())),
         ]),
         actions: [
           TextButton(onPressed: () => Navigator.pop(dialogContext, false), child: const Text('取消')),
@@ -299,60 +757,624 @@ class _HomeState extends State<Home> {
       )),
     );
     if (ok != true) return;
-    for (final product in products) {
-      if (selected.contains(product.code)) product.values[field] = value.text.trim();
+    final text = value.text.trim();
+    for (final item in items) {
+      if (!selected.contains(item.code.toUpperCase())) continue;
+      switch (field) {
+        case '庫存位置':
+          item.location = text;
+          break;
+        case '狀態':
+          item.status = text.isEmpty ? '正常' : text;
+          break;
+        case '系統庫存':
+          item.systemQty = int.tryParse(text) ?? item.systemQty;
+          break;
+        case '採購價':
+          item.cost = double.tryParse(text) ?? item.cost;
+          break;
+        case '售價':
+          item.price = double.tryParse(text) ?? item.price;
+          break;
+        case '最低售價':
+          item.minPrice = double.tryParse(text) ?? item.minPrice;
+          break;
+      }
     }
-    await _save();
-    await _audit('批次修改', '${selected.length} 筆商品的 $field');
+    await _saveLocal();
+    if (mounted) setState(() => pendingCount = computeItemDiffs(items, baseline).length);
     _message('已修改 ${selected.length} 筆商品的「$field」。');
   }
 
-  String _compose(Product product, String platform) {
-    final model = product.get('型號');
-    final keywords = product.get('關鍵詞');
-    final tags = keywords.isEmpty ? '' : '\n\n關鍵字：$keywords';
-    return '${product.display}${model.isEmpty ? '' : '｜$model'}\n\n'
-        '商品特色：\n・${product.get('廠牌').isEmpty ? product.display : product.get('廠牌')}商品\n'
-        '・規格：${model.isEmpty ? '請依實品確認' : model}\n'
-        '・庫存狀態與出貨方式請依賣場設定為準\n\n'
-        '下單前請確認款式與規格；商品內容以實際收到商品為準。$tags\n\n'
-        '[$platform 文案草稿，請依平台規範自行校對]';
+  Future<void> _openDiffAndUpload() async {
+    if (busy || !ready) return;
+    final diffs = computeItemDiffs(items, baseline);
+    if (diffs.isEmpty) {
+      _message('本次還沒有任何修改。');
+      return;
+    }
+    for (final diff in diffs) {
+      diff.selected = true;
+    }
+    var prefill = true;
+    final picked = await showDialog<Set<String>>(
+      context: context,
+      builder: (dialogContext) => StatefulBuilder(builder: (context, updateDialog) => AlertDialog(
+        title: Text('本次差異 ${diffs.length} 筆'),
+        content: SizedBox(width: 640, height: 480, child: Column(children: [
+          Row(children: [
+            TextButton(onPressed: () { for (final diff in diffs) { diff.selected = true; } updateDialog(() {}); }, child: const Text('全選')),
+            TextButton(onPressed: () { for (final diff in diffs) { diff.selected = false; } updateDialog(() {}); }, child: const Text('全不選')),
+            const Spacer(),
+            Row(children: [
+              Checkbox(value: prefill, onChanged: (next) => updateDialog(() => prefill = next == true)),
+              const Text('新商品預填選品資料卡'),
+            ]),
+          ]),
+          Expanded(child: ListView.builder(
+            itemCount: diffs.length,
+            itemBuilder: (context, index) {
+              final diff = diffs[index];
+              return CheckboxListTile(
+                value: diff.selected,
+                onChanged: (next) => updateDialog(() => diff.selected = next == true),
+                title: Text('${diff.isNew ? '【新增】' : ''}${diff.code} ${diff.item.name}'),
+                subtitle: Text(diff.isNew ? '新商品，上傳後會建檔' : diff.fields.map((field) => '${field.label}：${field.from} → ${field.to}').join('\n')),
+                isThreeLine: !diff.isNew && diff.fields.length > 1,
+              );
+            },
+          )),
+        ])),
+        actions: [
+          TextButton(
+            onPressed: () {
+              Navigator.pop(dialogContext, <String>{});
+            },
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () {
+              final codes = <String>{};
+              for (final diff in diffs) {
+                if (diff.selected) codes.add(diff.code.toUpperCase());
+              }
+              Navigator.pop(dialogContext, codes);
+            },
+            child: const Text('上傳勾選的商品'),
+          ),
+        ],
+      )),
+    );
+    if (picked == null || picked.isEmpty) {
+      if (picked != null) _message('已取消，這次沒有上傳任何修改。');
+      return;
+    }
+    await _uploadSelected(picked, prefillCard: prefill);
   }
 
-  Future<void> _draft(Product product, String platform) async {
-    final body = TextEditingController(text: _compose(product, platform));
-    final result = await showDialog<String>(
+  List<Object?> _rowWithPhotos(StockItem item, List<String> photos) {
+    final row = item.toRow();
+    row[20] = photos.join('|');
+    return row;
+  }
+
+  Future<bool> _confirmCloudItem(StockItem expected) async {
+    try {
+      final result = await WorkbenchApi.call({'action': 'itemStatus', 'code': expected.code});
+      if (result['ok'] != true || result['found'] != true || result['row'] is! List) return false;
+      final actual = StockItem.fromRow((result['row'] as List).cast<Object?>());
+      bool textMatches(String wanted, String received) => wanted.trim().isEmpty || wanted == received;
+      final expectedBarcodes = expected.barcodes.toSet();
+      final actualBarcodes = actual.barcodes.toSet();
+      return actual.code.trim().toUpperCase() == expected.code.trim().toUpperCase() &&
+          textMatches(expected.name, actual.name) &&
+          textMatches(expected.model, actual.model) &&
+          textMatches(expected.keywords, actual.keywords) &&
+          textMatches(expected.brandName, actual.brandName) &&
+          textMatches(expected.stockZone, actual.stockZone) &&
+          textMatches(expected.location, actual.location) &&
+          actual.systemQty == expected.systemQty &&
+          actual.cost == expected.cost &&
+          actual.price == expected.price &&
+          actual.minPrice == expected.minPrice &&
+          actual.shopeeListed == expected.shopeeListed &&
+          actual.rutenListed == expected.rutenListed &&
+          textMatches(expected.status, actual.status) &&
+          (expectedBarcodes.isEmpty || expectedBarcodes.difference(actualBarcodes).isEmpty) &&
+          textMatches(expected.note, actual.note) &&
+          textMatches(expected.buyUrl, actual.buyUrl) &&
+          expected.photos.every(actual.photos.contains) &&
+          actual.lastCountedQty == expected.lastCountedQty &&
+          actual.lastCountedAt == expected.lastCountedAt;
+    } catch (_) {}
+    return false;
+  }
+
+  Future<String?> _uploadOnePhoto(String path) async {
+    final file = File(path);
+    if (!file.existsSync()) throw StateError('找不到照片檔案：$path');
+    final bytes = await file.readAsBytes();
+    final dot = path.split('.').isNotEmpty ? path.split('.').last : 'jpg';
+    final ext = dot.length <= 5 ? dot : 'jpg';
+
+    final prepare = await WorkbenchApi.call({
+      'action': 'photoPrepare',
+      'name': '商品照片-${DateTime.now().millisecondsSinceEpoch}.$ext',
+      'contentType': ext.toLowerCase() == 'png' ? 'image/png' : 'image/jpeg',
+      'size': bytes.length,
+    });
+    if (prepare['ok'] != true) throw StateError('${prepare['error'] ?? '照片上傳位址取得失敗'}');
+    final put = await http.put(
+      Uri.parse('${prepare['uploadUrl']}'),
+      headers: {'Content-Type': '${prepare['contentType'] ?? 'image/jpeg'}'},
+      body: bytes,
+    );
+    if (put.statusCode < 200 || put.statusCode >= 300) throw StateError('照片上傳失敗（${put.statusCode}）');
+    final done = await WorkbenchApi.call({'action': 'photoComplete', 'fileId': '${prepare['fileId']}'});
+    if (done['ok'] != true) throw StateError('${done['error'] ?? '照片存檔失敗'}');
+    return '${done['downloadURL']}';
+  }
+
+  Future<void> _uploadSelected(Set<String> codes, {bool prefillCard = true}) async {
+    if (busy) return;
+    final queue = codes.toList();
+    setState(() => busy = true);
+    var doneCount = 0;
+    var photoCount = 0;
+    String? failure;
+    String? stoppedCode;
+    BuildContext? dialogContext;
+    final progress = ValueNotifier<String>('準備上傳…');
+    showDialog<void>(
       context: context,
-      builder: (context) => AlertDialog(
-        title: Text('產生 $platform 文案草稿'),
-        content: SizedBox(width: 560, child: TextField(
-          controller: body, minLines: 10, maxLines: 16,
-          decoration: const InputDecoration(labelText: '可編輯草稿', border: OutlineInputBorder()),
-        )),
+      barrierDismissible: false,
+      builder: (context) {
+        dialogContext = context;
+        return AlertDialog(
+          title: const Text('上傳到盤點台'),
+          content: ValueListenableBuilder<String>(
+            valueListenable: progress,
+            builder: (_, value, __) => Text(value),
+          ),
+        );
+      },
+    );
+    try {
+      for (final code in queue) {
+        StockItem? current;
+        for (final item in items) {
+          if (item.code.toUpperCase() == code) { current = item; break; }
+        }
+        if (current == null) { failure = '找不到這筆商品資料'; stoppedCode = code; break; }
+        final label = current.name.isEmpty ? current.code : current.name;
+        progress.value = '正在上傳「$label」（$doneCount／${queue.length}）…';
+        try {
+          final added = <String>[];
+          final paths = current.photosLocal.where((path) => File(path).existsSync()).toList();
+          for (var index = 0; index < paths.length; index++) {
+            progress.value = '正在上傳「$label」照片 ${index + 1}／${paths.length}…';
+            final url = await _uploadOnePhoto(paths[index]);
+            if (url != null && url.isNotEmpty && !current.photos.contains(url)) added.add(url);
+          }
+          final allPhotos = [...current.photos, ...added];
+          if (current.isLocalOnly) {
+            final barcode = current.barcodes.isNotEmpty ? current.barcodes.first : '';
+            final result = await WorkbenchApi.call({
+              'action': 'createItem',
+              'code': current.code,
+              'barcode': barcode,
+              'name': current.name,
+              'cost': current.cost,
+              'price': current.price,
+              'source': barcode.isEmpty ? '' : (current.barcodeSources[barcode] ?? ''),
+              'location': current.location,
+              'model': current.model,
+              'note': current.note,
+              'photos': allPhotos,
+            });
+            if (result['ok'] != true) throw StateError('${result['error'] ?? '建檔失敗'}');
+            final map = result['item'];
+            if (map is Map) {
+              final saved = StockItem.fromMap(Map<String, dynamic>.from(map));
+              current.id = saved.id;
+              current.photos = allPhotos;
+              current.photosLocal = [];
+            } else {
+              current.photos = allPhotos;
+              current.photosLocal = [];
+            }
+            if (prefillCard) {
+              try { await WorkbenchApi.call({'action': 'prefillCard', 'code': current.code}); } catch (_) {}
+            }
+          } else {
+            final result = await WorkbenchApi.call({
+              'action': 'apply',
+              'rows': [_rowWithPhotos(current, allPhotos)],
+              'createMissing': true,
+              'suppressMail': true,
+              'prefillCard': prefillCard,
+            });
+            if (result['ok'] != true) throw StateError('${result['error'] ?? '寫回失敗'}');
+            current.photos = allPhotos;
+            current.photosLocal = [];
+            if (!await _confirmCloudItem(current)) throw StateError('伺服器尚未確認商品已寫入');
+          }
+          final at = items.indexWhere((item) => item.code.toUpperCase() == code);
+          if (at >= 0) {
+            baseline.removeWhere((item) => item.code.toUpperCase() == code);
+            baseline.add(StockItem.fromMap(Map<String, dynamic>.from(items[at].toJson())));
+          }
+          await _saveLocal();
+          doneCount++;
+          photoCount += added.length;
+          if (mounted) setState(() => pendingCount = computeItemDiffs(items, baseline).length);
+        } catch (e) {
+          failure = '$e'.replaceFirst('Bad state: ', '');
+          stoppedCode = code;
+          break;
+        }
+      }
+      if (failure == null) {
+        try {
+          await WorkbenchApi.call({
+            'action': 'uploadComplete',
+            'codes': queue,
+            'batchId': '${DateTime.now().millisecondsSinceEpoch}-${queue.length}',
+          });
+        } catch (_) {}
+      }
+    } finally {
+      progress.dispose();
+      final context = dialogContext;
+      if (context != null && Navigator.of(context).canPop()) Navigator.of(context).pop();
+      if (mounted) setState(() => busy = false);
+    }
+    if (!mounted) return;
+    if (failure != null) {
+      _message('上傳停在「${stoppedCode ?? ''}」：$failure\n已完成 $doneCount 筆；再按一次會從未完成的商品接著傳。');
+    } else {
+      _message('上傳完成：$doneCount 筆商品、照片 $photoCount 張已同步到盤點台。');
+    }
+  }
+
+  Future<void> _pickCreatePhotos() async {
+    final picked = await FilePicker.platform.pickFiles(type: FileType.image, allowMultiple: true);
+    if (picked == null) return;
+    final paths = picked.files.map((file) => file.path ?? '').where((path) => path.isNotEmpty).toList();
+    if (paths.isEmpty) return;
+    setState(() => createPhotos = [...createPhotos, ...paths]);
+  }
+
+  Future<void> _submitCreate() async {
+    final name = createName.text.trim();
+    if (name.isEmpty) { _message('請填品名'); return; }
+    final barcode = createBarcode.text.trim();
+    if (barcode.isNotEmpty) {
+      final hit = _find(barcode);
+      if (hit != null) { _message('條碼已經綁在「${hit.name}」上，請改用綁條碼或直接編輯那一筆。'); return; }
+    }
+    setState(() { busy = true; notice = '正在建檔…'; });
+    try {
+      final uploaded = <String>[];
+      for (final path in createPhotos.where((path) => File(path).existsSync()).toList()) {
+        final url = await _uploadOnePhoto(path);
+        if (url != null && url.isNotEmpty) uploaded.add(url);
+      }
+      final result = await WorkbenchApi.call({
+        'action': 'createItem',
+        'barcode': barcode,
+        'name': name,
+        'cost': double.tryParse(createCost.text.trim()) ?? 0,
+        'price': double.tryParse(createPrice.text.trim()) ?? 0,
+        'source': createSource.text.trim(),
+        'location': createLocation.text.trim(),
+        'model': createModel.text.trim(),
+        'note': createNote.text.trim(),
+        'buyUrl': createBuyUrl.text.trim(),
+        'photos': uploaded,
+      });
+      if (result['ok'] != true) throw StateError('${result['error'] ?? '建檔失敗'}');
+      final map = result['item'];
+      if (map is Map) {
+        final saved = StockItem.fromMap(Map<String, dynamic>.from(map));
+        saved.photos = uploaded;
+        items.insert(0, saved);
+        baseline.add(StockItem.fromMap(Map<String, dynamic>.from(saved.toJson())));
+      }
+      await _saveLocal();
+      createBarcode.clear();
+      createName.clear();
+      createModel.clear();
+      createLocation.clear();
+      createCost.clear();
+      createPrice.clear();
+      createNote.clear();
+      createBuyUrl.clear();
+      createSource.clear();
+      if (mounted) setState(() { createPhotos = []; pendingCount = computeItemDiffs(items, baseline).length; });
+      _message('已建檔「$name」；記得到選品資料卡把六項填齊。');
+      _loadCards();
+    } catch (e) {
+      _message('建檔失敗：$e');
+    } finally {
+      if (mounted) setState(() => busy = false);
+    }
+  }
+
+  Future<void> _submitBind() async {
+    final code = bindCode.text.trim();
+    final barcode = bindBarcode.text.trim();
+    if (code.isEmpty || barcode.isEmpty) { _message('請填商品編號與條碼'); return; }
+    setState(() { busy = true; notice = '正在綁定條碼…'; });
+    try {
+      final result = await WorkbenchApi.call({
+        'action': 'bindBarcode', 'code': code, 'barcode': barcode, 'source': bindSource.text.trim(),
+      });
+      if (result['ok'] != true) throw StateError('${result['error'] ?? '綁定失敗'}');
+      final map = result['item'];
+      if (map is Map) {
+        final updated = StockItem.fromMap(Map<String, dynamic>.from(map));
+        final at = items.indexWhere((item) => item.code.toUpperCase() == code.toUpperCase());
+        if (at >= 0) {
+          items[at] = updated;
+          baseline.removeWhere((item) => item.code.toUpperCase() == code.toUpperCase());
+          baseline.add(StockItem.fromMap(Map<String, dynamic>.from(updated.toJson())));
+          await _saveLocal();
+        }
+      }
+      bindCode.clear();
+      bindBarcode.clear();
+      bindSource.clear();
+      if (mounted) setState(() => pendingCount = computeItemDiffs(items, baseline).length);
+      _message('已把 $barcode 綁到 $code。');
+    } catch (e) {
+      _message('綁定失敗：$e');
+    } finally {
+      if (mounted) setState(() => busy = false);
+    }
+  }
+
+  Future<void> _lookupAndFillBind(String input) async {
+    final hit = _find(input);
+    if (hit == null) { _message('找不到「$input」，請確認編號或條碼。'); return; }
+    setState(() => bindCode.text = hit.code);
+    _message('找到商品「${hit.name}」。');
+  }
+
+  Future<void> _lookupAndEdit(String input) async {
+    final hit = _find(input);
+    if (hit == null) {
+      final create = await showDialog<bool>(
+        context: context,
+        builder: (dialogContext) => AlertDialog(
+          title: const Text('查無這組條碼'),
+          content: Text('「$input」在商品庫裡找不到，要現場建檔嗎？'),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(dialogContext, false), child: const Text('取消')),
+            FilledButton(onPressed: () => Navigator.pop(dialogContext, true), child: const Text('去建檔')),
+          ],
+        ),
+      );
+      if (create == true && mounted) {
+        setState(() { createBarcode.text = input; page = 1; });
+      }
+      return;
+    }
+    _message('找到商品「${hit.name}」。');
+    await _editItem(hit);
+  }
+
+  Future<void> _loadCards() async {
+    if (!ready) return;
+    setState(() { cardsLoading = true; cardsNotice = ''; });
+    try {
+      final result = await WorkbenchApi.call({'action': 'listCards'});
+      if (result['ok'] != true) throw StateError('${result['error'] ?? '讀取失敗'}');
+      final list = ((result['cards'] as List?) ?? <dynamic>[])
+          .map((row) => SelectionCard.fromMap(Map<String, dynamic>.from(row as Map)))
+          .toList();
+      if (!mounted) return;
+      setState(() {
+        cards = list;
+        cardsNotice = list.isEmpty ? '目前沒有需要填卡的新商品。' : '';
+      });
+    } catch (e) {
+      if (mounted) setState(() => cardsNotice = '讀取資料卡失敗：$e');
+    } finally {
+      if (mounted) setState(() => cardsLoading = false);
+    }
+  }
+
+  Future<void> _loadCounts() async {
+    if (countsLoading) return;
+    setState(() { countsLoading = true; countsNotice = ''; });
+    try {
+      final result = await WorkbenchApi.call({'action': 'counts'});
+      if (result['ok'] != true) throw StateError('${result['error'] ?? '讀取失敗'}');
+      final list = ((result['counts'] as List?) ?? <dynamic>[])
+          .map((row) => StockCountSheet.fromMap(Map<String, dynamic>.from(row as Map)))
+          .toList();
+      final seasonRaw = result['season'];
+      final season = seasonRaw is Map ? Map<String, dynamic>.from(seasonRaw) : <String, dynamic>{};
+      if (!mounted) return;
+      setState(() {
+        countSheets = list;
+        countsSeason = '${season['label'] ?? ''}';
+        countsNotice = list.isEmpty ? '目前沒有盤點單。' : '';
+      });
+    } catch (e) {
+      if (mounted) setState(() => countsNotice = '讀取盤點單失敗：$e');
+    } finally {
+      if (mounted) setState(() => countsLoading = false);
+    }
+  }
+
+  Future<void> _openCount(StockCountSheet sheet) async {
+    setState(() {
+      openCount = sheet;
+      countLines = [];
+      countDetailSearch = '';
+      countDetailFilter = 'all';
+      countDetailNotice = '';
+    });
+    await _loadCountDetail();
+  }
+
+  Future<void> _loadCountDetail() async {
+    final sheet = openCount;
+    if (sheet == null) return;
+    setState(() { countDetailLoading = true; countDetailNotice = ''; });
+    try {
+      final result = await WorkbenchApi.call({'action': 'countDetail', 'countId': sheet.id});
+      if (result['ok'] != true) throw StateError('${result['error'] ?? '讀取失敗'}');
+      final countRaw = result['count'];
+      final parsedSheet = countRaw is Map ? StockCountSheet.fromMap(Map<String, dynamic>.from(countRaw)) : sheet;
+      final parsedLines = ((result['items'] as List?) ?? <dynamic>[])
+          .map((row) => StockCountLine.fromMap(Map<String, dynamic>.from(row as Map)))
+          .toList();
+      if (!mounted) return;
+      setState(() {
+        openCount = parsedSheet;
+        countLines = parsedLines;
+      });
+    } catch (e) {
+      if (mounted) setState(() => countDetailNotice = '讀取盤點單失敗：$e');
+    } finally {
+      if (mounted) setState(() => countDetailLoading = false);
+    }
+  }
+
+  Future<void> _editCountQty(StockCountLine line) async {
+    final sheet = openCount;
+    if (sheet == null) return;
+    if (sheet.status != '進行中') {
+      _message('這張盤點單目前是「${sheet.status}」，不能再改數量');
+      return;
+    }
+    final controller = TextEditingController(text: line.countedQty == null ? '' : '${line.countedQty}');
+    final action = await showDialog<String>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('填實盤數量'),
+        content: SizedBox(width: 360, child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Text(line.name.isEmpty ? line.code : line.name, style: const TextStyle(fontWeight: FontWeight.w600)),
+          const SizedBox(height: 2),
+          Text('${line.code}${line.location.isEmpty ? '' : ' · ${line.location}'} · 系統數量 ${line.systemQty}',
+              style: const TextStyle(fontSize: 12, color: Colors.black54)),
+          const SizedBox(height: 12),
+          TextField(
+            controller: controller,
+            autofocus: true,
+            keyboardType: TextInputType.number,
+            decoration: const InputDecoration(labelText: '實盤數量', hintText: '0', border: OutlineInputBorder()),
+            onSubmitted: (_) => Navigator.pop(dialogContext, 'save'),
+          ),
+        ])),
         actions: [
-          TextButton(onPressed: () => Navigator.pop(context), child: const Text('關閉')),
-          FilledButton(onPressed: () => Navigator.pop(context, body.text), child: const Text('複製文字')),
+          if (line.countedQty != null)
+            TextButton(onPressed: () => Navigator.pop(dialogContext, 'clear'), child: const Text('清除（回到未盤）')),
+          TextButton(onPressed: () => Navigator.pop(dialogContext), child: const Text('取消')),
+          FilledButton(onPressed: () => Navigator.pop(dialogContext, 'save'), child: const Text('儲存')),
         ],
       ),
     );
-    if (result == null) return;
-    await Clipboard.setData(ClipboardData(text: result));
-    await _audit('建立文案草稿', '${product.code} · $platform');
-    _message('文案草稿已複製；請人工確認平台規範與商品資訊。');
+    if (action == null) { controller.dispose(); return; }
+    int? qty;
+    if (action == 'save') {
+      final parsed = int.tryParse(controller.text.trim());
+      controller.dispose();
+      if (parsed == null || parsed < 0) {
+        _message('實盤數量要填 0 或正整數');
+        return;
+      }
+      qty = parsed;
+    } else {
+      controller.dispose();
+    }
+    setState(() => savingCountLineId = line.id);
+    try {
+      final result = await WorkbenchApi.call({
+        'action': 'saveCountQty',
+        'countId': sheet.id,
+        'itemId': line.id,
+        'qty': qty,
+      });
+      if (result['ok'] != true) throw StateError('${result['error'] ?? '儲存失敗'}');
+      if (!mounted) return;
+      setState(() {
+        line.applyCounted(qty);
+        final summaryRaw = result['summary'];
+        if (summaryRaw is Map) sheet.applySummary(Map<String, dynamic>.from(summaryRaw));
+      });
+      _message(qty == null ? '已清除，回到未盤' : '已記下 ${line.name.isEmpty ? line.code : line.name}：實盤 $qty');
+    } catch (e) {
+      _message('儲存失敗：$e');
+    } finally {
+      if (mounted) setState(() => savingCountLineId = null);
+    }
   }
 
-  Future<void> _edit(Product product) async {
-    const fields = ['品名', '型號', '關鍵詞', '廠牌', '庫存位置', '庫存數量', '採購價', '售價', '最低售價', '條碼', '備註'];
-    final controllers = {for (final field in fields) field: TextEditingController(text: product.get(field))};
+  String _countPercent(int counted, int total) {
+    if (total <= 0 || counted <= 0) return '0%';
+    final value = counted / total * 100;
+    if (value < 0.1) return '<0.1%';
+    return '${(value * 10).round() / 10}%';
+  }
+
+  List<StockCountLine> get _filteredCountLines {
+    final keyword = countDetailSearch.trim().toLowerCase();
+    final audit = openCount?.isAuditMode == true;
+    return countLines.where((line) {
+      if (countDetailFilter == 'incomplete' || countDetailFilter == 'uncounted') {
+        if (line.completionLevel >= 4) return false;
+      } else if (countDetailFilter == 'level0') {
+        if (line.completionLevel != 0) return false;
+      } else if (countDetailFilter == 'level1') {
+        if (line.completionLevel != 1) return false;
+      } else if (countDetailFilter == 'level2') {
+        if (line.completionLevel != 2) return false;
+      } else if (countDetailFilter == 'level3') {
+        if (line.completionLevel != 3) return false;
+      } else if (countDetailFilter == 'level4' || countDetailFilter == 'complete') {
+        if (line.completionLevel < 4) return false;
+      } else if (countDetailFilter == 'diff') {
+        if (audit || line.diff == null || line.diff == 0) return false;
+      } else if (countDetailFilter == 'audited') {
+        if (!line.audited) return false;
+      } else if (countDetailFilter == 'unaudited') {
+        if (line.audited) return false;
+      }
+      if (keyword.isEmpty) return true;
+      return '${line.code} ${line.name} ${line.location} ${line.barcodes.join(' ')}'.toLowerCase().contains(keyword);
+    }).toList();
+  }
+
+  Future<void> _openCard(SelectionCard card) async {
+    final category = TextEditingController(text: card.category);
+    final priceRange = TextEditingController(text: card.priceRange);
+    final spec = TextEditingController(text: card.spec.isEmpty ? card.model : card.spec);
+    final supplier = TextEditingController(text: card.supplier.isEmpty ? card.supplierSource : card.supplier);
+    final url = TextEditingController(text: card.url);
+    final sellingPoints = TextEditingController(text: card.sellingPoints);
     final ok = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
-        title: Text('編輯 ${product.display}'),
-        content: SizedBox(width: 520, child: SingleChildScrollView(
-          child: Column(children: fields.map((field) => TextField(
-            controller: controllers[field], decoration: InputDecoration(labelText: field),
-          )).toList()),
-        )),
+        title: Text('選品資料卡 ${card.code}'),
+        content: SizedBox(width: 560, child: SingleChildScrollView(child: Column(children: [
+          Text(card.name, style: const TextStyle(fontWeight: FontWeight.bold)),
+          const SizedBox(height: 8),
+          TextField(controller: category, decoration: const InputDecoration(labelText: '商品分類', border: OutlineInputBorder())),
+          const SizedBox(height: 8),
+          TextField(controller: priceRange, decoration: const InputDecoration(labelText: '市場價格區間', border: OutlineInputBorder())),
+          const SizedBox(height: 8),
+          TextField(controller: spec, decoration: const InputDecoration(labelText: '核心規格', border: OutlineInputBorder())),
+          const SizedBox(height: 8),
+          TextField(controller: supplier, decoration: const InputDecoration(labelText: '供應商資訊', border: OutlineInputBorder())),
+          const SizedBox(height: 8),
+          TextField(controller: url, decoration: const InputDecoration(labelText: '參考網址', border: OutlineInputBorder())),
+          const SizedBox(height: 8),
+          TextField(controller: sellingPoints, minLines: 2, maxLines: 5, decoration: const InputDecoration(labelText: '痛點賣點', border: OutlineInputBorder())),
+        ]))),
         actions: [
           TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('取消')),
           FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('儲存')),
@@ -360,142 +1382,120 @@ class _HomeState extends State<Home> {
       ),
     );
     if (ok != true) return;
-    for (final field in fields) {
-      product.values[field] = controllers[field]!.text.trim();
+    try {
+      final result = await WorkbenchApi.call({
+        'action': 'saveCard',
+        'code': card.code,
+        'cardCategory': category.text.trim(),
+        'cardPriceRange': priceRange.text.trim(),
+        'cardSpec': spec.text.trim(),
+        'cardSupplier': supplier.text.trim(),
+        'cardUrl': url.text.trim(),
+        'cardSellingPoints': sellingPoints.text.trim(),
+      });
+      if (result['ok'] != true) throw StateError('${result['error'] ?? '儲存失敗'}');
+      card
+        ..category = category.text.trim()
+        ..priceRange = priceRange.text.trim()
+        ..spec = spec.text.trim()
+        ..supplier = supplier.text.trim()
+        ..url = url.text.trim()
+        ..sellingPoints = sellingPoints.text.trim();
+      if (mounted) setState(() {});
+      _message(result['done'] == true ? '資料卡已填齊，商品建檔員會去建 TickTick 卡。' : '資料卡已儲存，還差 ${6 - card.filledCount} 項才填齊。');
+      _loadCards();
+    } catch (e) {
+      _message('儲存失敗：$e');
     }
-    await _save();
-    await _audit('編輯商品', product.code);
-    if (mounted) setState(() {});
   }
 
-  Future<void> _shipping() async {
-    final text = TextEditingController();
-    final pasted = await showDialog<String>(
+  Future<void> _restoreAll() async {
+    if (busy || !ready) return;
+    final diffs = computeItemDiffs(items, baseline).where((diff) => !diff.isNew).toList();
+    if (diffs.isEmpty) { _message('沒有可復原的修改。'); return; }
+    final confirmed = await showDialog<bool>(
       context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('出貨單條碼對點'),
-        content: SizedBox(width: 560, child: Column(mainAxisSize: MainAxisSize.min, children: [
-          const Text('此版本尚未接上截圖 OCR；可先貼上已辨識的出貨單文字。'),
-          TextField(controller: text, minLines: 8, maxLines: 14,
-              decoration: const InputDecoration(labelText: '貼上辨識文字', border: OutlineInputBorder())),
-        ])),
+      builder: (dialogContext) => AlertDialog(
+        title: Text('復原 ${diffs.length} 筆到下載當時'),
+        content: const Text('會把雲端這幾筆的品名、型號、庫位、數量、價格、狀態、備註寫回下載當時的值，並留一筆復原紀錄。確定要復原嗎？'),
         actions: [
-          TextButton(onPressed: () => Navigator.pop(context), child: const Text('取消')),
-          FilledButton(onPressed: () => Navigator.pop(context, text.text), child: const Text('整理對點表')),
+          TextButton(onPressed: () => Navigator.pop(dialogContext, false), child: const Text('取消')),
+          FilledButton(onPressed: () => Navigator.pop(dialogContext, true), child: const Text('復原')),
         ],
       ),
     );
-    if (pasted == null) return;
-    final lines = findBarcodeMatches(pasted, products);
-    final output = lines.isEmpty ? '沒有辨識到 8–14 位數字條碼' : lines.join('\n');
-    if (!mounted) return;
-    await showDialog<void>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: Text('對點結果（${lines.length} 組條碼）'),
-        content: SelectableText(output),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(context), child: const Text('關閉')),
-          FilledButton(onPressed: () {
-            Clipboard.setData(ClipboardData(text: output));
-            Navigator.pop(context);
-          }, child: const Text('複製清單')),
-        ],
-      ),
-    );
-    await _audit('整理出貨對點', '${lines.length} 組條碼');
-  }
-
-  Future<void> _imageNote() async {
-    final result = await FilePicker.platform.pickFiles(type: FileType.image, allowMultiple: true);
-    if (result == null) return;
-    _message('已選取 ${result.files.length} 張照片。去背與平台尺寸服務尚未接通，原圖未變更。');
-  }
-
-  Future<void> _accounts() async {
-    final users = await LocalAccounts.read();
-    final email = TextEditingController();
-    final displayName = TextEditingController();
-    final password = TextEditingController();
-    await showDialog<void>(
-      context: context,
-      builder: (dialogContext) => StatefulBuilder(builder: (context, updateDialog) => AlertDialog(
-        title: const Text('本機帳號管理'),
-        content: SizedBox(width: 540, child: SingleChildScrollView(child: Column(mainAxisSize: MainAxisSize.min, children: [
-          ...users.entries.map((entry) => ListTile(
-            title: Text('${entry.value['name']} · ${entry.key}'),
-            subtitle: Text('${entry.value['role'] == 'admin' ? '管理員' : '操作人員'} · ${entry.value['enabled'] == true ? '啟用' : '已停用'}'),
-            trailing: entry.key == widget.accountId
-                ? const Text('目前登入')
-                : IconButton(
-                    icon: Icon(entry.value['enabled'] == true ? Icons.block : Icons.check_circle_outline),
-                    tooltip: entry.value['enabled'] == true ? '停用' : '重新啟用',
-                    onPressed: () async {
-                      entry.value['enabled'] = entry.value['enabled'] != true;
-                      await LocalAccounts.write(users);
-                      await _audit('變更本機帳號狀態', '${entry.key} · ${entry.value['enabled'] == true ? '啟用' : '停用'}');
-                      updateDialog(() {});
-                    },
-                  ),
-          )),
-          const Divider(),
-          TextField(controller: email, decoration: const InputDecoration(labelText: '新增帳號 Email')),
-          TextField(controller: displayName, decoration: const InputDecoration(labelText: '姓名')),
-          TextField(controller: password, obscureText: true, decoration: const InputDecoration(labelText: '初始密碼（至少 10 字元）')),
-        ]))),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(dialogContext), child: const Text('完成')),
-          FilledButton(
-            onPressed: () async {
-              final id = email.text.trim().toLowerCase();
-              if (id.isEmpty || displayName.text.trim().isEmpty || password.text.length < 10 || users.containsKey(id)) {
-                ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('請填妥資料、密碼至少 10 字元，且帳號不可重複。')));
-                return;
-              }
-              users[id] = {
-                'name': displayName.text.trim(), 'role': 'staff', 'enabled': true, ...LocalAccounts.hash(password.text),
-              };
-              await LocalAccounts.write(users);
-              await _audit('新增本機操作人員', id);
-              updateDialog(() {});
-              email.clear(); displayName.clear(); password.clear();
-            },
-            child: const Text('新增操作人員'),
-          ),
-        ],
-      )),
-    );
+    if (confirmed != true) return;
+    setState(() { busy = true; notice = '正在復原…'; });
+    try {
+      final byCode = <String, StockItem>{for (final entry in baseline) entry.code.trim().toUpperCase(): entry};
+      final payload = <Map<String, dynamic>>[];
+      for (final diff in diffs) {
+        final base = byCode[diff.code.trim().toUpperCase()];
+        if (base == null) continue;
+        payload.add({
+          'code': base.code,
+          'name': base.name,
+          'model': base.model,
+          'location': base.location,
+          'note': base.note,
+          'status': base.status,
+          'systemQty': base.systemQty,
+          'cost': base.cost,
+          'price': base.price,
+          'minPrice': base.minPrice,
+          'lastCountedQty': base.lastCountedQty,
+          'lastCountedAt': base.lastCountedAt,
+        });
+      }
+      final result = await WorkbenchApi.call({'action': 'restore', 'items': payload, 'reason': 'Windows作業台復原'});
+      if (result['ok'] != true) throw StateError('${result['error'] ?? '復原失敗'}');
+      await _download();
+      _message('已復原 ${result['updated'] ?? payload.length} 筆，並重新下載最新資料。');
+    } catch (e) {
+      _message('復原失敗：$e');
+    } finally {
+      if (mounted) setState(() => busy = false);
+    }
   }
 
   @override
   Widget build(BuildContext context) {
-    final pages = [_catalog(), _copyPage(), _shippingPage(), _photoPage(), _syncPage()];
+    final pages = [_workPage(), _createPage(), _bindPage(), _cardsPage(), _countsPage(), _restorePage()];
     return Scaffold(
       body: Row(children: [
         NavigationRail(
           extended: true,
           selectedIndex: page,
-          onDestinationSelected: (index) => setState(() => page = index),
+          onDestinationSelected: (index) {
+            setState(() => page = index);
+            if (index == 4 && !countsLoading) _loadCounts();
+          },
           leading: const Padding(
             padding: EdgeInsets.all(20),
             child: Text('商品作業台', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 19, color: brand)),
           ),
-          destinations: const [
-            NavigationRailDestination(icon: Icon(Icons.inventory_2_outlined), label: Text('商品資料')),
-            NavigationRailDestination(icon: Icon(Icons.edit_note), label: Text('平台文案')),
-            NavigationRailDestination(icon: Icon(Icons.local_shipping_outlined), label: Text('出貨對點')),
-            NavigationRailDestination(icon: Icon(Icons.photo_library_outlined), label: Text('商品照片')),
-            NavigationRailDestination(icon: Icon(Icons.cloud_sync_outlined), label: Text('雲端同步')),
+          destinations: [
+            NavigationRailDestination(icon: const Icon(Icons.inventory_2_outlined), label: Text(pendingCount > 0 ? '商品作業（$pendingCount）' : '商品作業')),
+            const NavigationRailDestination(icon: Icon(Icons.add_box_outlined), label: Text('現場建檔')),
+            const NavigationRailDestination(icon: Icon(Icons.link), label: Text('綁條碼')),
+            const NavigationRailDestination(icon: Icon(Icons.assignment_outlined), label: Text('選品資料卡')),
+            const NavigationRailDestination(icon: Icon(Icons.fact_check_outlined), label: Text('盤點單')),
+            const NavigationRailDestination(icon: Icon(Icons.history), label: Text('復原')),
           ],
           trailing: Expanded(child: Column(mainAxisAlignment: MainAxisAlignment.end, children: [
-            if (widget.account['role'] == 'admin') IconButton(
-              tooltip: '帳號管理', onPressed: _accounts, icon: const Icon(Icons.manage_accounts_outlined),
-            ),
+            if (_updateAvailable)
+              IconButton(
+                tooltip: '發現新版，可一鍵更新',
+                onPressed: _promptUpdate,
+                icon: const Badge(child: Icon(Icons.system_update, color: brand)),
+              ),
             IconButton(
               tooltip: '登出',
-              onPressed: () => Navigator.of(context).pushAndRemoveUntil(
-                MaterialPageRoute(builder: (_) => const Gate()), (_) => false,
-              ),
+              onPressed: () async {
+                await WorkbenchAuth.logout();
+                if (!mounted) return;
+                Navigator.of(context).pushAndRemoveUntil(MaterialPageRoute(builder: (_) => const Gate()), (_) => false);
+              },
               icon: const Icon(Icons.logout),
             ),
           ])),
@@ -505,144 +1505,470 @@ class _HomeState extends State<Home> {
           Expanded(child: pages[page]),
           Container(
             width: double.infinity, padding: const EdgeInsets.all(10), color: Colors.white,
-            child: Text('${widget.account['name']} · ${widget.account['role'] == 'admin' ? '管理員' : '操作人員'}　　$notice',
-                maxLines: 2, overflow: TextOverflow.ellipsis),
+            child: Text('${widget.account['name']} · Windows 作業台 $appVersion　　$notice', maxLines: 2, overflow: TextOverflow.ellipsis),
           ),
         ])),
       ]),
     );
   }
 
-  Widget _catalog() {
+  Widget _workPage() {
     final query = search.text.trim().toLowerCase();
-    final rows = products.where((product) => query.isEmpty || product.values.values.any((value) => value.toLowerCase().contains(query))).toList();
-    const fields = ['商品編號', '品名', '型號', '庫存位置', '庫存數量', '採購價', '售價', '條碼'];
+    final rows = items.where((item) {
+      if (query.isEmpty) return true;
+      return '${item.code} ${item.name} ${item.model} ${item.location} ${item.barcodes.join(' ')}'.toLowerCase().contains(query);
+    }).toList()
+      ..sort((left, right) => left.location.compareTo(right.location));
     return Padding(
       padding: const EdgeInsets.all(24),
       child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
         Row(children: [
-          Text('商品資料', style: Theme.of(context).textTheme.headlineMedium),
+          Text('商品作業', style: Theme.of(context).textTheme.headlineMedium),
           const Spacer(),
-          OutlinedButton.icon(onPressed: _import, icon: const Icon(Icons.file_open), label: const Text('匯入 CSV')),
+          OutlinedButton.icon(onPressed: busy ? null : _download, icon: const Icon(Icons.download), label: const Text('下載最新')),
           const SizedBox(width: 8),
-          OutlinedButton.icon(onPressed: _export, icon: const Icon(Icons.download), label: const Text('匯出 CSV')),
+          FilledButton.icon(
+            onPressed: busy || !ready || pendingCount == 0 ? null : _openDiffAndUpload,
+            icon: const Icon(Icons.upload),
+            label: Text(pendingCount > 0 ? '比對上傳（$pendingCount）' : '比對上傳'),
+          ),
         ]),
         const SizedBox(height: 8),
-        Text('本機商品 ${products.length} 筆 · 勾選 ${selected.length} 筆批次修改'),
-        const SizedBox(height: 16),
+        Text(ready
+            ? '「$sourcePlatform${sourceDatabase.isEmpty ? '' : ' · $sourceDatabase'}」${items.length} 筆${loadedAt == null ? '' : ' · 下載於 ${fmtDateTime(loadedAt!)}'} · 待上傳 $pendingCount 筆'
+            : '還沒下載商品庫，請按右上「下載最新」。'),
+        const SizedBox(height: 12),
         Row(children: [
-          SizedBox(width: 360, child: TextField(
+          SizedBox(width: 300, child: TextField(
             controller: search,
             onChanged: (_) => setState(() {}),
-            decoration: const InputDecoration(prefixIcon: Icon(Icons.search), hintText: '搜尋品名、編號、型號或條碼', border: OutlineInputBorder()),
+            decoration: const InputDecoration(prefixIcon: Icon(Icons.search), hintText: '搜尋品名、編號、型號、條碼、庫位', border: OutlineInputBorder()),
           )),
+          const SizedBox(width: 8),
+          OutlinedButton.icon(onPressed: () => _lookupAndEdit(search.text.trim()), icon: const Icon(Icons.barcode_reader), label: const Text('查條碼／編號')),
           const SizedBox(width: 8),
           FilledButton.tonalIcon(onPressed: _batchEdit, icon: const Icon(Icons.edit), label: const Text('批次修改')),
         ]),
         const SizedBox(height: 12),
-        Expanded(child: Card(child: products.isEmpty
-            ? const Center(child: Text('匯入商品 CSV 開始使用'))
-            : SingleChildScrollView(
-                scrollDirection: Axis.horizontal,
-                child: SingleChildScrollView(child: DataTable(
-                  columns: [const DataColumn(label: Text('選取')), ...fields.map((field) => DataColumn(label: Text(field)))],
-                  rows: rows.map((product) => DataRow(
-                    selected: selected.contains(product.code),
-                    onSelectChanged: (value) => setState(() {
-                      if (value == true) { selected.add(product.code); } else { selected.remove(product.code); }
-                    }),
-                    cells: [
-                      DataCell(Checkbox(
-                        value: selected.contains(product.code),
-                        onChanged: (value) => setState(() {
-                          if (value == true) { selected.add(product.code); } else { selected.remove(product.code); }
+        Expanded(child: Card(child: !ready
+            ? const Center(child: Text('請先下載最新商品庫資料'))
+            : rows.isEmpty
+                ? const Center(child: Text('沒有符合的商品'))
+                : ListView.builder(
+                    itemCount: rows.length,
+                    itemBuilder: (context, index) {
+                      final item = rows[index];
+                      final key = item.code.toUpperCase();
+                      final checked = selected.contains(key);
+                      return CheckboxListTile(
+                        value: checked,
+                        onChanged: (next) => setState(() {
+                          if (next == true) { selected.add(key); } else { selected.remove(key); }
                         }),
-                      )),
-                      ...fields.map((field) => DataCell(
-                        Text(product.get(field), maxLines: 1, overflow: TextOverflow.ellipsis), onTap: () => _edit(product),
-                      )),
-                    ],
-                  )).toList(),
-                )),
-              ),
-        )),
+                        title: Text('${item.code} ${item.display}'),
+                        subtitle: Text('${item.location.isEmpty ? '未填庫位' : item.location} · 庫存 ${item.systemQty} · 採購 ${fmtMoney(item.cost)} · 售價 ${item.priceText}${item.photosLocal.isNotEmpty ? ' · 待上傳照片 ${item.photosLocal.length} 張' : ''}'),
+                        secondary: TextButton(onPressed: () => _editItem(item), child: const Text('編輯')),
+                      );
+                    },
+                  ))),
       ]),
     );
   }
 
-  Widget _copyPage() {
-    final query = search.text.trim().toLowerCase();
-    final rows = products.where((product) => query.isEmpty ||
-        '${product.code} ${product.name} ${product.get('型號')}'.toLowerCase().contains(query)).toList();
+  Widget _createPage() => Padding(
+        padding: const EdgeInsets.all(24),
+        child: SingleChildScrollView(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Text('現場建檔', style: Theme.of(context).textTheme.headlineMedium),
+          const SizedBox(height: 8),
+          const Text('掃到未建檔條碼時直接建一筆；照片用檔案選擇上傳。建檔後記得到選品資料卡填六項。'),
+          const SizedBox(height: 16),
+          TextField(controller: createBarcode, decoration: const InputDecoration(labelText: '條碼（選填）', border: OutlineInputBorder())),
+          const SizedBox(height: 8),
+          TextField(controller: createName, decoration: const InputDecoration(labelText: '品名（必填）', border: OutlineInputBorder())),
+          const SizedBox(height: 8),
+          Row(children: [
+            Expanded(child: TextField(controller: createModel, decoration: const InputDecoration(labelText: '型號', border: OutlineInputBorder()))),
+            const SizedBox(width: 8),
+            Expanded(child: TextField(controller: createLocation, decoration: const InputDecoration(labelText: '庫存位置', border: OutlineInputBorder()))),
+          ]),
+          const SizedBox(height: 8),
+          Row(children: [
+            Expanded(child: TextField(controller: createCost, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: '採購價', border: OutlineInputBorder()))),
+            const SizedBox(width: 8),
+            Expanded(child: TextField(controller: createPrice, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: '售價', border: OutlineInputBorder()))),
+          ]),
+          const SizedBox(height: 8),
+          TextField(controller: createSource, decoration: const InputDecoration(labelText: '進貨店家（寫進條碼來源）', border: OutlineInputBorder())),
+          const SizedBox(height: 8),
+          TextField(controller: createNote, decoration: const InputDecoration(labelText: '備註', border: OutlineInputBorder())),
+          const SizedBox(height: 8),
+          TextField(controller: createBuyUrl, decoration: const InputDecoration(labelText: '購買網址', border: OutlineInputBorder())),
+          const SizedBox(height: 12),
+          Row(children: [
+            OutlinedButton.icon(onPressed: _pickCreatePhotos, icon: const Icon(Icons.add_photo_alternate_outlined), label: Text('選擇照片（${createPhotos.length} 張）')),
+            const SizedBox(width: 8),
+            if (createPhotos.isNotEmpty) TextButton(onPressed: () => setState(() => createPhotos = []), child: const Text('清除')),
+          ]),
+          if (createPhotos.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.only(top: 8),
+              child: Text(createPhotos.join('\n'), style: const TextStyle(fontSize: 12, color: Colors.black54)),
+            ),
+          const SizedBox(height: 16),
+          FilledButton.icon(onPressed: busy ? null : _submitCreate, icon: const Icon(Icons.add), label: const Text('建立商品')),
+        ])),
+      );
+
+  Widget _bindPage() => Padding(
+        padding: const EdgeInsets.all(24),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Text('綁條碼', style: Theme.of(context).textTheme.headlineMedium),
+          const SizedBox(height: 8),
+          const Text('已經建過檔但沒綁條碼：把這次的條碼補到那筆商品上，順便記來源店家。'),
+          const SizedBox(height: 16),
+          TextField(controller: bindBarcode, decoration: const InputDecoration(labelText: '條碼', border: OutlineInputBorder())),
+          const SizedBox(height: 8),
+          TextField(controller: bindCode, decoration: const InputDecoration(labelText: '商品編號（例如 AMAHAD0631）', border: OutlineInputBorder())),
+          const SizedBox(height: 8),
+          TextField(controller: bindSource, decoration: const InputDecoration(labelText: '這組條碼的進貨店家（選填）', border: OutlineInputBorder())),
+          const SizedBox(height: 16),
+          Row(children: [
+            OutlinedButton.icon(onPressed: () => _lookupAndFillBind(bindBarcode.text.trim()), icon: const Icon(Icons.search), label: const Text('查條碼')),
+            const SizedBox(width: 8),
+            FilledButton.icon(onPressed: busy ? null : _submitBind, icon: const Icon(Icons.link), label: const Text('綁定')),
+          ]),
+        ]),
+      );
+
+  Widget _cardsPage() => Padding(
+        padding: const EdgeInsets.all(24),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Row(children: [
+            Text('選品資料卡', style: Theme.of(context).textTheme.headlineMedium),
+            const Spacer(),
+            OutlinedButton.icon(onPressed: cardsLoading ? null : _loadCards, icon: const Icon(Icons.refresh), label: const Text('重新讀取')),
+          ]),
+          const SizedBox(height: 8),
+          Text(cardsNotice.isEmpty ? '新商品 ${cards.length} 筆；點一筆把分類、價格區間、規格、供應商、網址、賣點六項填齊。' : cardsNotice),
+          const SizedBox(height: 12),
+          Expanded(child: Card(child: cardsLoading
+              ? const Center(child: CircularProgressIndicator())
+              : cards.isEmpty
+                  ? const Center(child: Text('目前沒有需要填卡的新商品'))
+                  : ListView.builder(
+                      itemCount: cards.length,
+                      itemBuilder: (context, index) {
+                        final card = cards[index];
+                        return ListTile(
+                          leading: Icon(card.done ? Icons.check_circle : Icons.radio_button_unchecked, color: card.done ? Colors.green : brand),
+                          title: Text('${card.code} ${card.name}'),
+                          subtitle: Text('已填 ${card.filledCount}／6${card.done ? ' · 已完成' : ''}'),
+                          trailing: const Text('填卡'),
+                          onTap: () => _openCard(card),
+                        );
+                      },
+                    ))),
+        ]),
+      );
+
+  Widget _countsPage() => openCount == null ? _countListPage() : _countDetailPage();
+
+  Widget _countListPage() => Padding(
+        padding: const EdgeInsets.all(24),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Row(children: [
+            Text('盤點單', style: Theme.of(context).textTheme.headlineMedium),
+            const SizedBox(width: 12),
+            if (countsSeason.isNotEmpty)
+              Text('本季：$countsSeason · 與手機 App 同步', style: const TextStyle(color: Colors.black54)),
+            const Spacer(),
+            OutlinedButton.icon(onPressed: countsLoading ? null : _loadCounts, icon: const Icon(Icons.refresh), label: const Text('重新整理')),
+          ]),
+          const SizedBox(height: 8),
+          if (countsNotice.isNotEmpty) Text(countsNotice, style: const TextStyle(color: Colors.black54)),
+          const SizedBox(height: 10),
+          Expanded(child: Card(child: countsLoading && countSheets.isEmpty
+              ? const Center(child: CircularProgressIndicator())
+              : countSheets.isEmpty
+                  ? const Center(child: Text('還沒有盤點單'))
+                  : ListView.separated(
+                      padding: const EdgeInsets.all(12),
+                      itemCount: countSheets.length,
+                      separatorBuilder: (_, __) => const Divider(height: 1),
+                      itemBuilder: (context, index) {
+                        final sheet = countSheets[index];
+                        return InkWell(
+                          onTap: () => _openCount(sheet),
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 6),
+                            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                              Row(children: [
+                                Expanded(child: Text(sheet.name, style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600))),
+                                Container(
+                                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                                  decoration: BoxDecoration(
+                                    color: brand.withValues(alpha: 0.10),
+                                    borderRadius: BorderRadius.circular(999),
+                                  ),
+                                  child: Text(sheet.status, style: const TextStyle(fontSize: 12, color: brand, fontWeight: FontWeight.w600)),
+                                ),
+                              ]),
+                              const SizedBox(height: 4),
+                              Text(
+                                '${sheet.season.isEmpty ? '' : '${sheet.season} · '}${sheet.scopeText}${sheet.isCurrentSeason ? ' · 本季' : ''}',
+                                style: const TextStyle(fontSize: 12, color: Colors.black54),
+                              ),
+                              const SizedBox(height: 8),
+                              Row(children: [
+                                Expanded(
+                                  child: ClipRRect(
+                                    borderRadius: BorderRadius.circular(4),
+                                    child: LinearProgressIndicator(
+                                      value: sheet.totalItems > 0 ? (sheet.countedCount / sheet.totalItems).clamp(0.0, 1.0) : 0,
+                                      minHeight: 7,
+                                      backgroundColor: const Color(0xFFE4E9E7),
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(width: 12),
+                                Text(
+                                  '${sheet.countedCount} / ${sheet.totalItems}（${_countPercent(sheet.countedCount, sheet.totalItems)}）',
+                                  style: const TextStyle(fontWeight: FontWeight.w600, color: brand),
+                                ),
+                              ]),
+                              const SizedBox(height: 6),
+                              Text(
+                                '第4級資料齊全 ${sheet.countedCount} / ${sheet.totalItems}（${_countPercent(sheet.countedCount, sheet.totalItems)}）',
+                                style: const TextStyle(fontSize: 12, color: Colors.black54),
+                              ),
+                              const SizedBox(height: 2),
+                              Text(
+                                '第0級 ${sheet.levelCount(0)} · 第1級 ${sheet.levelCount(1)} · 第2級 ${sheet.levelCount(2)} · 第3級 ${sheet.levelCount(3)} · 第4級 ${sheet.levelCount(4)}',
+                                style: const TextStyle(fontSize: 12, color: Colors.black54),
+                              ),
+                              if (sheet.isAuditMode) ...[
+                                const SizedBox(height: 2),
+                                Text(
+                                  '已盤查 ${sheet.auditedCount} 件（有照片且本季按過盤價完成）',
+                                  style: const TextStyle(fontSize: 12, color: Colors.black54),
+                                ),
+                              ],
+                              const SizedBox(height: 2),
+                              Text(
+                                '未補齊 ${sheet.uncounted} 件${sheet.isAuditMode ? '' : ' · 差異 ${sheet.diffCount} 筆'}'
+                                '${!sheet.isAuditMode && sheet.diffCount > 0 ? '（合計 ${sheet.diffTotal > 0 ? '+' : ''}${sheet.diffTotal}）' : ''}'
+                                '${sheet.startedAt > 0 ? ' · 開單 ${fmtDateTime(sheet.startedAt)}' : ''}',
+                                style: const TextStyle(fontSize: 12, color: Colors.black54),
+                              ),
+                            ]),
+                          ),
+                        );
+                      },
+                    ))),
+        ]),
+      );
+
+  Widget _countDetailPage() {
+    final sheet = openCount!;
+    final shown = _filteredCountLines;
+    final editable = sheet.status == '進行中';
     return Padding(
       padding: const EdgeInsets.all(24),
       child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        Text('平台文案草稿', style: Theme.of(context).textTheme.headlineMedium),
-        const Text('依商品主檔產生可編輯草稿；不會自動發布，請人工核對事實與平台規範。'),
-        const SizedBox(height: 16),
-        TextField(controller: search, onChanged: (_) => setState(() {}),
-            decoration: const InputDecoration(prefixIcon: Icon(Icons.search), hintText: '搜尋商品', border: OutlineInputBorder())),
-        const SizedBox(height: 12),
-        Expanded(child: Card(child: ListView.builder(
-          itemCount: rows.length,
-          itemBuilder: (context, index) {
-            final product = rows[index];
-            return ListTile(
-              leading: const Icon(Icons.inventory_2_outlined),
-              title: Text(product.display),
-              subtitle: Text('${product.code} · ${product.get('型號')}'),
-              trailing: Wrap(children: ['蝦皮', '酷澎', '露天'].map((platform) => TextButton(
-                onPressed: () => _draft(product, platform), child: Text(platform),
-              )).toList()),
-            );
-          },
-        ))),
+        Row(children: [
+          TextButton.icon(
+            onPressed: () {
+              setState(() {
+                openCount = null;
+                countLines = [];
+                countDetailNotice = '';
+              });
+              _loadCounts();
+            },
+            icon: const Icon(Icons.arrow_back),
+            label: const Text('回盤點單列表'),
+          ),
+          const SizedBox(width: 8),
+          Expanded(child: Text(sheet.name, style: Theme.of(context).textTheme.headlineMedium, overflow: TextOverflow.ellipsis)),
+          if (countDetailNotice.isNotEmpty)
+            Padding(padding: const EdgeInsets.only(right: 12), child: Text(countDetailNotice, style: const TextStyle(color: Colors.redAccent))),
+          OutlinedButton.icon(onPressed: countDetailLoading ? null : _loadCountDetail, icon: const Icon(Icons.refresh), label: const Text('重新整理')),
+        ]),
+        const SizedBox(height: 8),
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(14),
+            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Row(children: [
+                Text('${sheet.season.isEmpty ? '' : '${sheet.season} · '}${sheet.scopeText}', style: const TextStyle(color: Colors.black54)),
+                const Spacer(),
+                Text('狀態：${sheet.status}${editable ? (sheet.isAuditMode ? '（可確認盤查）' : '（可填數量）') : '（唯讀）'}', style: const TextStyle(fontWeight: FontWeight.w600)),
+              ]),
+              const SizedBox(height: 8),
+              ClipRRect(
+                borderRadius: BorderRadius.circular(4),
+                child: LinearProgressIndicator(
+                  value: sheet.totalItems > 0 ? (sheet.countedCount / sheet.totalItems).clamp(0.0, 1.0) : 0,
+                  minHeight: 8,
+                  backgroundColor: const Color(0xFFE4E9E7),
+                ),
+              ),
+              const SizedBox(height: 8),
+              Text(
+                '第4級資料齊全 ${sheet.countedCount} / ${sheet.totalItems}（${_countPercent(sheet.countedCount, sheet.totalItems)}） · 未補齊 ${sheet.uncounted}'
+                '${sheet.isAuditMode ? ' · 已盤查 ${countLines.where((one) => one.audited).length}' : ' · 差異 ${sheet.diffCount} 筆${sheet.diffCount > 0 ? '，合計 ${sheet.diffTotal > 0 ? '+' : ''}${sheet.diffTotal}' : ''}'}',
+                style: const TextStyle(fontSize: 15, fontWeight: FontWeight.bold),
+              ),
+              const SizedBox(height: 4),
+              Text(
+                '第0級 ${sheet.levelCount(0)} · 第1級 ${sheet.levelCount(1)} · 第2級 ${sheet.levelCount(2)} · 第3級 ${sheet.levelCount(3)} · 第4級 ${sheet.levelCount(4)}',
+                style: const TextStyle(fontSize: 12, color: Colors.black54),
+              ),
+              const SizedBox(height: 4),
+              Text(
+                '完成度分級：第0級盤價完成（沒有編號）；第1級有商品編號；第2級有條碼＋商品編號；第3級有條碼＋商品編號＋照片；第4級所有資料補齊（編號、條碼、照片、品名、型號、採購價、售價、最低售價、購買連結），第4級完成就等同已盤點。進度看第4級件數。'
+                '${sheet.isAuditMode ? '\n外店盤查：已盤查＝有照片可以對到本季採購價，且本季按過商品頁的「盤價完成」；不用填數量' : ''}',
+                style: const TextStyle(fontSize: 12, color: Colors.black54),
+              ),
+            ]),
+          ),
+        ),
+        const SizedBox(height: 10),
+        Wrap(spacing: 8, runSpacing: 6, crossAxisAlignment: WrapCrossAlignment.center, children: [
+          SizedBox(width: 360, child: TextField(
+            onChanged: (value) => setState(() => countDetailSearch = value),
+            decoration: const InputDecoration(prefixIcon: Icon(Icons.search), hintText: '搜尋品名、編號、庫位、條碼', border: OutlineInputBorder()),
+          )),
+          ChoiceChip(label: Text('全部 ${countLines.length}'), selected: countDetailFilter == 'all', onSelected: (_) => setState(() => countDetailFilter = 'all')),
+          ChoiceChip(
+            label: Text('未補齊 ${countLines.where((one) => one.completionLevel < 4).length}'),
+            selected: countDetailFilter == 'incomplete',
+            onSelected: (_) => setState(() => countDetailFilter = 'incomplete'),
+          ),
+          ChoiceChip(label: Text('第0級 ${countLines.where((one) => one.completionLevel == 0).length}'), selected: countDetailFilter == 'level0', onSelected: (_) => setState(() => countDetailFilter = 'level0')),
+          ChoiceChip(label: Text('第1級 ${countLines.where((one) => one.completionLevel == 1).length}'), selected: countDetailFilter == 'level1', onSelected: (_) => setState(() => countDetailFilter = 'level1')),
+          ChoiceChip(label: Text('第2級 ${countLines.where((one) => one.completionLevel == 2).length}'), selected: countDetailFilter == 'level2', onSelected: (_) => setState(() => countDetailFilter = 'level2')),
+          ChoiceChip(label: Text('第3級 ${countLines.where((one) => one.completionLevel == 3).length}'), selected: countDetailFilter == 'level3', onSelected: (_) => setState(() => countDetailFilter = 'level3')),
+          ChoiceChip(label: Text('第4級 ${countLines.where((one) => one.completionLevel >= 4).length}'), selected: countDetailFilter == 'level4', onSelected: (_) => setState(() => countDetailFilter = 'level4')),
+          if (sheet.isAuditMode) ...[
+            ChoiceChip(
+              label: Text('已盤查 ${countLines.where((one) => one.audited).length}'),
+              selected: countDetailFilter == 'audited',
+              onSelected: (_) => setState(() => countDetailFilter = 'audited'),
+            ),
+            ChoiceChip(
+              label: Text('未盤查 ${countLines.where((one) => !one.audited).length}'),
+              selected: countDetailFilter == 'unaudited',
+              onSelected: (_) => setState(() => countDetailFilter = 'unaudited'),
+            ),
+          ] else
+            ChoiceChip(label: Text('有差異 ${countLines.where((one) => one.diff != null && one.diff != 0).length}'), selected: countDetailFilter == 'diff', onSelected: (_) => setState(() => countDetailFilter = 'diff')),
+        ]),
+        const SizedBox(height: 10),
+        Expanded(child: Card(child: countDetailLoading && countLines.isEmpty
+            ? const Center(child: CircularProgressIndicator())
+            : shown.isEmpty
+                ? const Center(child: Text('沒有符合的商品'))
+                : ListView.builder(
+                    itemCount: shown.length,
+                    itemBuilder: (context, index) {
+                      final line = shown[index];
+                      if (sheet.isAuditMode) {
+                        final atText = line.priceCheckedAt > 0
+                            ? '盤價完成 ${fmtDateTime(line.priceCheckedAt)}${line.priceCheckedBy.isEmpty ? '' : ' · ${line.priceCheckedBy}'}'
+                            : '';
+                        return ListTile(
+                          dense: true,
+                          title: Text(line.name.isEmpty ? line.code : line.name, maxLines: 1, overflow: TextOverflow.ellipsis),
+                          subtitle: Text(
+                            '${line.completionLevelBadge} ${line.missingText}\n'
+                            '${line.code}${line.location.isEmpty ? '' : ' · ${line.location}'}'
+                            '${line.status.isNotEmpty && line.status != '正常' ? ' · ${line.status}' : ''}'
+                            '${atText.isEmpty ? '' : ' · $atText'}',
+                            style: const TextStyle(fontSize: 12),
+                          ),
+                          trailing: Text(
+                            line.audited ? '已盤查' : '未盤查',
+                            style: TextStyle(fontWeight: FontWeight.w600, color: line.audited ? brand : Colors.black45),
+                          ),
+                        );
+                      }
+                      final diff = line.diff;
+                      final diffText = diff == null ? '' : (diff == 0 ? '無差異' : '差異 ${diff > 0 ? '+' : ''}$diff');
+                      return ListTile(
+                        dense: true,
+                        title: Text(line.name.isEmpty ? line.code : line.name, maxLines: 1, overflow: TextOverflow.ellipsis),
+                        subtitle: Text(
+                          '${line.completionLevelBadge} ${line.missingText}\n'
+                          '${line.code}${line.location.isEmpty ? '' : ' · ${line.location}'}'
+                          ' · 系統 ${line.systemQty}${line.countedQty == null ? '' : ' · $diffText'}',
+                          style: const TextStyle(fontSize: 12),
+                        ),
+                        trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+                          Text(
+                            line.countedQty == null ? '未盤' : '實盤 ${line.countedQty}',
+                            style: TextStyle(fontWeight: FontWeight.w600, color: line.countedQty == null ? Colors.black45 : brand),
+                          ),
+                          const SizedBox(width: 12),
+                          SizedBox(
+                            width: 78,
+                            child: savingCountLineId == line.id
+                                ? const Center(child: SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2)))
+                                : OutlinedButton(
+                                    onPressed: savingCountLineId == null && editable ? () => _editCountQty(line) : null,
+                                    child: const Text('填數量'),
+                                  ),
+                          ),
+                        ]),
+                        onTap: savingCountLineId == null && editable ? () => _editCountQty(line) : null,
+                      );
+                    },
+                  ))),
       ]),
     );
   }
 
-  Widget _shippingPage() => Padding(
+  Widget _restorePage() => Padding(
         padding: const EdgeInsets.all(24),
         child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Text('出貨單對點', style: Theme.of(context).textTheme.headlineMedium),
+          Text('復原', style: Theme.of(context).textTheme.headlineMedium),
           const SizedBox(height: 8),
-          const Text('依出貨單上的條碼核對商品主檔，結果可複製成清單。此版本尚未內建截圖 OCR。'),
-          const SizedBox(height: 20),
-          FilledButton.icon(onPressed: _shipping, icon: const Icon(Icons.document_scanner_outlined), label: const Text('貼上辨識文字並整理')),
+          const Text('把雲端商品寫回下載當時的值，價格變動會留一筆復原紀錄。新增的商品不會被刪除。'),
           const SizedBox(height: 16),
-          const Card(child: Padding(
-            padding: EdgeInsets.all(20),
-            child: Text('目前可比對 8–14 位數字條碼與本機商品 CSV；自動辨識出貨單截圖尚未完成。'),
-          )),
-        ]),
-      );
-
-  Widget _photoPage() => Padding(
-        padding: const EdgeInsets.all(24),
-        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Text('商品照片', style: Theme.of(context).textTheme.headlineMedium),
-          const SizedBox(height: 8),
-          const Text('選取照片後可確認檔案；去背與平台尺寸處理服務尚未接通，因此不會產生或覆寫圖片。'),
+          FilledButton.icon(onPressed: busy ? null : _restoreAll, icon: const Icon(Icons.history), label: const Text('復原全部修改到下載當時')),
           const SizedBox(height: 16),
-          FilledButton.icon(onPressed: _imageNote, icon: const Icon(Icons.add_photo_alternate_outlined), label: const Text('選取商品照片')),
-          const SizedBox(height: 20),
-          const Card(child: Padding(padding: EdgeInsets.all(20), child: Text('待完成：一鍵去背、平台照片尺寸與版型轉換、批次另存。'))),
-        ]),
-      );
-
-  Widget _syncPage() => Padding(
-        padding: const EdgeInsets.all(24),
-        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Text('雲端同步', style: Theme.of(context).textTheme.headlineMedium),
-          const SizedBox(height: 8),
-          const Card(child: Padding(
-            padding: EdgeInsets.all(20),
-            child: Text('尚未連接商品雲端 API。現行 API 使用手機共用通行碼，沒有授權人員個人登入、管理員停用或操作稽核端點；為避免把共用密鑰包進 EXE，雲端下載與上傳目前停用。'),
+          Card(child: Padding(
+            padding: const EdgeInsets.all(20),
+            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Text('版本：Windows 作業台 $appVersion · 已連接盤點台雲端資料庫。'),
+              const SizedBox(height: 4),
+              Text(_updateMessage),
+              if (_downloading) ...[
+                const SizedBox(height: 12),
+                LinearProgressIndicator(value: _downloadProgress > 0 ? _downloadProgress : null),
+                const SizedBox(height: 4),
+                Text(_downloadProgress > 0 ? '下載中…${(_downloadProgress * 100).toStringAsFixed(0)}%' : '下載中…'),
+              ],
+              const SizedBox(height: 12),
+              Wrap(spacing: 8, children: [
+                FilledButton.icon(
+                  onPressed: _checkingUpdate || _downloading ? null : () => _checkUpdate(),
+                  icon: const Icon(Icons.refresh),
+                  label: Text(_checkingUpdate ? '檢查中…' : '檢查更新'),
+                ),
+                if (_updateAvailable)
+                  FilledButton.tonalIcon(
+                    onPressed: _downloading ? null : _promptUpdate,
+                    icon: const Icon(Icons.system_update),
+                    label: const Text('一鍵下載安裝'),
+                  ),
+                TextButton(
+                  onPressed: WorkbenchUpdater.openReleasesPage,
+                  child: const Text('看版本頁'),
+                ),
+              ]),
+            ]),
           )),
-          const SizedBox(height: 12),
-          Text('本機草稿商品：${products.length} 筆'),
-          const Text('可先用 CSV 匯入／匯出測試資料；本機帳號不會同步到其他電腦。'),
         ]),
       );
 }
-
