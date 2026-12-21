@@ -16,7 +16,7 @@ const brand = Color(0xFF246B5E);
 const _secureStorage = FlutterSecureStorage();
 
 /// Windows 作業台版本，發新版時一起改。
-const String appVersion = '0.3.8';
+const String appVersion = '0.3.9';
 
 /// 盤點台手機資料介面：Windows 用員工登入憑證走同一套，不用手機通行碼。
 const String apiBase = 'https://app-api.cubelv.com';
@@ -336,14 +336,14 @@ class _HomeState extends State<Home> {
     setState(() { _checkingUpdate = true; if (!silent) _updateMessage = '正在檢查更新…'; });
     try {
       final latest = await WorkbenchUpdater.checkLatest();
-      final installer = latest.installer;
-      final hasNew = WorkbenchUpdater.compare(latest.version, WorkbenchUpdater.currentVersion) > 0 && installer != null;
+      final asset = latest.preferred;
+      final hasNew = WorkbenchUpdater.compare(latest.version, WorkbenchUpdater.currentVersion) > 0 && asset != null;
       if (!mounted) return;
       setState(() {
         _latest = latest;
         _updateAvailable = hasNew;
         _updateMessage = hasNew
-            ? '發現新版 ${latest.version}（目前 ${WorkbenchUpdater.currentVersion}），可一鍵下載安裝。'
+            ? '發現新版 ${latest.version}（目前 ${WorkbenchUpdater.currentVersion}），可一鍵下載更新。'
             : '目前已是最新版（${WorkbenchUpdater.currentVersion}，最新 ${latest.version}）。';
       });
       if (hasNew) _promptUpdate();
@@ -360,7 +360,7 @@ class _HomeState extends State<Home> {
 
   Future<void> _promptUpdate() async {
     final latest = _latest;
-    final installer = latest?.installer;
+    final installer = latest?.preferred;
     if (latest == null || installer == null) return;
     final sizeText = installer.size > 0 ? '（約 ${(installer.size / 1024 / 1024).toStringAsFixed(1)} MB）' : '';
     final notes = latest.notes.trim();
@@ -374,7 +374,7 @@ class _HomeState extends State<Home> {
           crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: [
             Text('目前版本：${WorkbenchUpdater.currentVersion}；最新版本：${latest.version}。'),
             const SizedBox(height: 8),
-            Text('安裝檔：${installer.name}$sizeText'),
+            Text('更新檔：${installer.name}$sizeText'),
             if (shownNotes.isNotEmpty) ...[
               const SizedBox(height: 12),
               const Text('版本說明：', style: TextStyle(fontWeight: FontWeight.bold)),
@@ -382,13 +382,13 @@ class _HomeState extends State<Home> {
               SelectableText(shownNotes),
             ],
             const SizedBox(height: 12),
-            const Text('更新前建議先按「比對上傳」把修改同步上去。安裝時會覆蓋舊版，本機已下載的商品資料會保留。'),
+            const Text('更新前建議先按「比對上傳」把修改同步上去。按下更新後會下載新版、驗證檔案完整、覆蓋舊版並自動重新開啟作業台，本機已下載的商品資料會保留。'),
           ],
         ))),
         actions: [
           TextButton(onPressed: () => Navigator.pop(context, 'later'), child: const Text('稍後')),
           TextButton(onPressed: () => Navigator.pop(context, 'page'), child: const Text('看版本頁')),
-          FilledButton(onPressed: () => Navigator.pop(context, 'update'), child: const Text('一鍵下載安裝')),
+          FilledButton(onPressed: () => Navigator.pop(context, 'update'), child: const Text('一鍵下載更新')),
         ],
       ),
     );
@@ -397,21 +397,47 @@ class _HomeState extends State<Home> {
   }
 
   Future<void> _downloadAndInstall() async {
-    final installer = _latest?.installer;
-    if (installer == null || _downloading) return;
+    final latest = _latest;
+    final portable = latest?.portable;
+    final installer = latest?.installer;
+    final asset = portable ?? installer;
+    if (latest == null || asset == null || _downloading) return;
     setState(() { _downloading = true; _downloadProgress = 0; });
     try {
-      final path = await WorkbenchUpdater.download(installer, onProgress: (received, total) {
+      final path = await WorkbenchUpdater.download(asset, onProgress: (received, total) {
         if (mounted && total > 0) setState(() => _downloadProgress = received / total);
       });
       if (!mounted) return;
       setState(() { _downloading = false; _downloadProgress = 0; });
+      if (portable != null) {
+        await WorkbenchUpdater.extractPortable(path);
+        if (!mounted) return;
+        final go = await showDialog<bool>(
+          context: context,
+          barrierDismissible: false,
+          builder: (context) => AlertDialog(
+            title: const Text('下載完成，開始更新'),
+            content: const Text('新版檔案已下載並驗證完成。\n按下「立即更新」會關閉作業台、換上新版檔案，換好自動重新開啟，本機資料和下載的商品都會保留。'),
+            actions: [
+              TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('稍後再更新')),
+              FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('立即更新')),
+            ],
+          ),
+        );
+        if (go == true) {
+          await WorkbenchUpdater.applyPortableUpdate(
+              '${File(path).parent.path}${Platform.pathSeparator}extracted');
+        } else {
+          _message('新版檔案已準備好，可以再按「檢查更新」重新更新。');
+        }
+        return;
+      }
       final go = await showDialog<bool>(
         context: context,
         barrierDismissible: false,
         builder: (context) => AlertDialog(
           title: const Text('下載完成，開始安裝'),
-          content: Text('安裝檔已下載：${installer.name}\n按下「開始安裝」會關閉作業台並啟動安裝程式，請跟著安裝精靈完成覆蓋安裝。'),
+          content: Text('安裝程式已下載：${asset.name}\n按下「開始安裝」會關閉作業台並啟動安裝程式，請跟著安裝精靈完成安裝。'),
           actions: [
             TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('稍後自己裝')),
             FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('開始安裝')),
@@ -419,7 +445,7 @@ class _HomeState extends State<Home> {
         ),
       );
       if (go == true) await WorkbenchUpdater.launchInstaller(path);
-      else _message('安裝檔已下載，稍後可手動執行安裝。');
+      else _message('安裝檔已下載，稍後可手動執行。');
     } catch (e) {
       if (!mounted) return;
       setState(() { _downloading = false; _downloadProgress = 0; });
@@ -1244,6 +1270,26 @@ class _HomeState extends State<Home> {
     }
   }
 
+  /// 從盤點單列表點一件商品：開它的商品資料卡（同一套編輯對話框，可以盤價完成、選照片、改資料）。
+  Future<void> _openCountItem(StockCountLine line) async {
+    final code = line.code.trim().toUpperCase();
+    StockItem? item;
+    for (final one in items) {
+      if (one.id.isNotEmpty && one.id == line.id) { item = one; break; }
+    }
+    if (item == null && code.isNotEmpty) {
+      for (final one in items) {
+        if (one.code.trim().toUpperCase() == code) { item = one; break; }
+      }
+    }
+    if (item == null) {
+      _message('本機商品庫找不到「${line.name.isEmpty ? line.code : line.name}」，請先按「下載最新資料」再試。');
+      return;
+    }
+    await _editItem(item);
+    if (openCount != null && mounted) await _loadCountDetail();
+  }
+
   Future<void> _editCountQty(StockCountLine line) async {
     final sheet = openCount;
     if (sheet == null) return;
@@ -1864,7 +1910,10 @@ class _HomeState extends State<Home> {
           ] else
             ChoiceChip(label: Text('有差異 ${countLines.where((one) => one.diff != null && one.diff != 0).length}'), selected: countDetailFilter == 'diff', onSelected: (_) => setState(() => countDetailFilter = 'diff')),
         ]),
-        const SizedBox(height: 10),
+        const SizedBox(height: 6),
+        const Text('點商品列可進入商品資料卡：看照片、按「盤價完成」、補照片、改資料；存好後按「比對上傳」才會同步到盤點台。',
+            style: TextStyle(fontSize: 12, color: Colors.black54)),
+        const SizedBox(height: 6),
         Expanded(child: Card(child: countDetailLoading && countLines.isEmpty
             ? const Center(child: CircularProgressIndicator())
             : shown.isEmpty
@@ -1887,10 +1936,15 @@ class _HomeState extends State<Home> {
                             '${atText.isEmpty ? '' : ' · $atText'}',
                             style: const TextStyle(fontSize: 12),
                           ),
-                          trailing: Text(
-                            line.audited ? '已盤查' : '未盤查',
-                            style: TextStyle(fontWeight: FontWeight.w600, color: line.audited ? brand : Colors.black45),
-                          ),
+                          trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+                            Text(
+                              line.audited ? '已盤查' : '未盤查',
+                              style: TextStyle(fontWeight: FontWeight.w600, color: line.audited ? brand : Colors.black45),
+                            ),
+                            const SizedBox(width: 4),
+                            const Icon(Icons.chevron_right, size: 18, color: Colors.black45),
+                          ]),
+                          onTap: () => _openCountItem(line),
                         );
                       }
                       final diff = line.diff;
@@ -1920,7 +1974,7 @@ class _HomeState extends State<Home> {
                                   ),
                           ),
                         ]),
-                        onTap: savingCountLineId == null && editable ? () => _editCountQty(line) : null,
+                        onTap: savingCountLineId == null ? () => _openCountItem(line) : null,
                       );
                     },
                   ))),
