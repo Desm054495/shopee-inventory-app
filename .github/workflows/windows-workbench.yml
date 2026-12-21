@@ -46,13 +46,25 @@ jobs:
         shell: pwsh
         run: |
           $rel = 'windows_workbench/build/windows/x64/runner/Release'
-          $crt = Get-ChildItem 'C:\Program Files\Microsoft Visual Studio\2022' -Recurse -Filter 'msvcp140.dll' -ErrorAction SilentlyContinue |
-            Where-Object { $_.FullName -match 'x64\\Microsoft\.VC\d+\.CRT' } | Select-Object -First 1
+          $names = @('msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll', 'concrt140.dll')
+          $crt = $null
+          foreach ($root in @('C:\Program Files\Microsoft Visual Studio\2022', 'C:\Program Files (x86)\Microsoft Visual Studio\2022')) {
+            if (-not (Test-Path $root)) { continue }
+            $crt = Get-ChildItem $root -Recurse -Filter 'msvcp140.dll' -ErrorAction SilentlyContinue |
+              Where-Object { $_.FullName -match '\\x64\\Microsoft\.VC\d+\.CRT\\' } |
+              Sort-Object FullName -Descending | Select-Object -First 1
+            if ($crt) { break }
+          }
+          if (-not $crt -and (Test-Path 'C:\Windows\System32\msvcp140.dll')) {
+            $crt = Get-Item 'C:\Windows\System32\msvcp140.dll'
+          }
           if (-not $crt) { throw '找不到 Visual C++ 執行階段 DLL（x64）' }
-          foreach ($name in @('msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll', 'concrt140.dll')) {
+          Write-Host "來源：$($crt.DirectoryName)"
+          foreach ($name in $names) {
             $src = Join-Path $crt.DirectoryName $name
             if (Test-Path $src) { Copy-Item $src (Join-Path $rel $name) -Force }
           }
+          if (-not (Test-Path (Join-Path $rel 'msvcp140.dll'))) { throw 'Visual C++ 執行階段 DLL 沒有複製進程式資料夾' }
           Get-ChildItem $rel -Filter '*.dll' | Select-Object -ExpandProperty Name
       - name: 編譯 Windows 安裝程式
         shell: pwsh
