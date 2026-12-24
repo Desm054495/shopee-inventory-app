@@ -118,6 +118,8 @@ class StockItem {
     this.buyPrice = 0,
     this.buyPriceStatus = '未比價',
     this.buyPriceCheckedAt = 0,
+    this.buyCurrency = '',
+    this.buyPriceNote = '',
     this.photos = const [],
     this.photosLocal = const [],
     this.priceHistory = const [],
@@ -152,6 +154,8 @@ class StockItem {
   double buyPrice;
   String buyPriceStatus;
   int buyPriceCheckedAt;
+  String buyCurrency;
+  String buyPriceNote;
 
   /// 已經在盤點台的照片網址
   List<String> photos;
@@ -190,6 +194,8 @@ class StockItem {
         buyPrice: _double(map['buyPrice']),
         buyPriceStatus: '${map['buyPriceStatus'] ?? '未比價'}',
         buyPriceCheckedAt: _int(map['buyPriceCheckedAt']),
+        buyCurrency: '${map['buyCurrency'] ?? ''}',
+        buyPriceNote: '${map['buyPriceNote'] ?? ''}',
         photos: _stringList(map['photos']),
         photosLocal: _stringList(map['photosLocal']),
         priceHistory: _historyList(map['priceHistory']),
@@ -225,6 +231,8 @@ class StockItem {
         buyPrice: buyPrice,
         buyPriceStatus: buyPriceStatus,
         buyPriceCheckedAt: buyPriceCheckedAt,
+        buyCurrency: buyCurrency,
+        buyPriceNote: buyPriceNote,
         photos: photos,
         photosLocal: photosLocal,
         priceHistory: priceHistory,
@@ -287,6 +295,8 @@ class StockItem {
         'buyPrice': buyPrice,
         'buyPriceStatus': buyPriceStatus,
         'buyPriceCheckedAt': buyPriceCheckedAt,
+        'buyCurrency': buyCurrency,
+        'buyPriceNote': buyPriceNote,
         'photos': photos,
         'photosLocal': photosLocal,
         'priceHistory': priceHistory,

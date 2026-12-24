@@ -16,7 +16,9 @@ const brand = Color(0xFF246B5E);
 const _secureStorage = FlutterSecureStorage();
 
 /// Windows 作業台版本，發新版時一起改。
-const String appVersion = '0.3.9';
+const String appVersion = '0.3.10';
+int _asInt(Object? value) => int.tryParse('${value ?? ''}') ?? double.tryParse('${value ?? ''}')?.round() ?? 0;
+double _asDouble(Object? value) => double.tryParse('${value ?? ''}') ?? 0;
 
 /// 盤點台手機資料介面：Windows 用員工登入憑證走同一套，不用手機通行碼。
 const String apiBase = 'https://app-api.cubelv.com';
@@ -547,6 +549,78 @@ class _HomeState extends State<Home> {
 
   StockItem? _find(String input) => findProduct(items, input);
 
+  /// 打開購買連結（Windows 預設瀏覽器），並告訴盤點台剛點開這一筆，之後的截圖才會對到這筆商品
+  Future<void> _openBuyUrl(StockItem item, String url) async {
+    final trimmed = url.trim();
+    if (trimmed.isEmpty) {
+      _message('這筆沒有填購買網址');
+      return;
+    }
+    if (!trimmed.startsWith('http://') && !trimmed.startsWith('https://')) {
+      _message('購買網址要從 http:// 或 https:// 開始');
+      return;
+    }
+    try {
+      await Process.run('rundll32', ['url.dll,FileProtocolHandler', trimmed]);
+      try {
+        await WorkbenchApi.call({
+          'action': 'recordShotLink',
+          'itemId': item.id,
+          'code': item.code,
+          'at': DateTime.now().millisecondsSinceEpoch,
+        });
+      } catch (_) {
+        // 記錄失敗不影響已經打開的網頁
+      }
+      _message('已打開連結；在商品頁按截圖熱鍵（Ctrl+Shift+S），回來按「收回截圖並讀價」。');
+    } catch (error) {
+      _message('打不開連結：$error');
+    }
+  }
+
+  /// 收回截圖並讀價：把電腦截圖熱鍵傳到雲端的截圖收回來，看圖讀價、比對規格後寫回盤點台
+  Future<String> _syncShotsFromCloud() async {
+    try {
+      final result = await WorkbenchApi.call({'action': 'syncShots'});
+      if (result['ok'] != true) throw StateError('${result['error'] ?? '收回截圖失敗'}');
+      final added = _asInt(result['added']);
+      final filled = _asInt(result['filled']);
+      final specPending = _asInt(result['specPending']);
+      final unmatched = _asInt(result['unmatched']);
+      final remaining = _asInt(result['remaining']);
+      final updated = result['updated'];
+      if (updated is List) {
+        for (final raw in updated) {
+          if (raw is! Map) continue;
+          final row = Map<String, dynamic>.from(raw);
+          final id = '${row['id'] ?? ''}'.trim();
+          final code = '${row['code'] ?? ''}'.trim().toUpperCase();
+          var index = id.isEmpty ? -1 : items.indexWhere((one) => one.id == id);
+          if (index < 0 && code.isNotEmpty) index = items.indexWhere((one) => one.code.trim().toUpperCase() == code);
+          if (index < 0) continue;
+          final one = items[index];
+          one
+            ..buyPrice = _asDouble(row['buyPrice'])
+            ..buyCurrency = '${row['buyCurrency'] ?? ''}'
+            ..buyPriceStatus = '${row['buyPriceStatus'] ?? '未比價'}'
+            ..buyPriceNote = '${row['buyPriceNote'] ?? ''}'
+            ..buyPriceCheckedAt = _asInt(row['buyPriceCheckedAt']);
+        }
+        await _saveLocal();
+        if (mounted) setState(() {});
+      }
+      final parts = <String>['新收回 $added 張'];
+      if (filled > 0) parts.add('讀到價 $filled 筆');
+      if (specPending > 0) parts.add('$specPending 筆規格不符未寫入');
+      if (unmatched > 0) parts.add('$unmatched 張對不到商品');
+      if (remaining > 0) parts.add('還有 $remaining 張，再按一次');
+      if (added == 0 && unmatched == 0) parts.add('目前沒有新截圖');
+      return parts.join('，');
+    } catch (error) {
+      return '收回截圖失敗：$error';
+    }
+  }
+
   Future<void> _editItem(StockItem item) async {
     final name = TextEditingController(text: item.name);
     final model = TextEditingController(text: item.model);
@@ -676,6 +750,33 @@ class _HomeState extends State<Home> {
           TextField(controller: note, decoration: const InputDecoration(labelText: '備註', border: OutlineInputBorder())),
           const SizedBox(height: 8),
           TextField(controller: buyUrl, decoration: const InputDecoration(labelText: '購買網址', border: OutlineInputBorder())),
+          const SizedBox(height: 6),
+          Wrap(spacing: 8, runSpacing: 6, crossAxisAlignment: WrapCrossAlignment.center, children: [
+            OutlinedButton.icon(
+              onPressed: () => _openBuyUrl(item, buyUrl.text),
+              icon: const Icon(Icons.open_in_new, size: 18),
+              label: const Text('打開購買連結'),
+            ),
+            OutlinedButton.icon(
+              onPressed: () async {
+                final message = await _syncShotsFromCloud();
+                updateDialog(() {});
+                _message(message);
+              },
+              icon: const Icon(Icons.photo_camera_back_outlined, size: 18),
+              label: const Text('收回截圖並讀價'),
+            ),
+          ]),
+          const SizedBox(height: 4),
+          Align(
+            alignment: Alignment.centerLeft,
+            child: Text(
+              item.buyPrice > 0 || item.buyPriceStatus != '未比價'
+                  ? '通路價：${item.buyPrice > 0 ? '${item.buyCurrency.isEmpty ? '' : '${item.buyCurrency} '}${item.buyPrice % 1 == 0 ? item.buyPrice.toStringAsFixed(0) : item.buyPrice}' : '—'}｜${item.buyPriceStatus}${item.buyPriceNote.isEmpty ? '' : '\n${item.buyPriceNote}'}'
+                  : '尚未比價；打開連結後用電腦截圖熱鍵（Ctrl+Shift+S）截圖，再按「收回截圖並讀價」。',
+              style: const TextStyle(fontSize: 12, color: Colors.black54),
+            ),
+          ),
           const SizedBox(height: 8),
           Align(alignment: Alignment.centerLeft, child: Text('照片：雲端 ${item.photos.length} 張 · 待上傳 ${item.photosLocal.length} 張')),
           const SizedBox(height: 4),
