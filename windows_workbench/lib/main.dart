@@ -16,7 +16,7 @@ const brand = Color(0xFF246B5E);
 const _secureStorage = FlutterSecureStorage();
 
 /// Windows 作業台版本，發新版時一起改。
-const String appVersion = '0.3.11';
+const String appVersion = '0.3.12';
 int _asInt(Object? value) => int.tryParse('${value ?? ''}') ?? double.tryParse('${value ?? ''}')?.round() ?? 0;
 double _asDouble(Object? value) => double.tryParse('${value ?? ''}') ?? 0;
 
@@ -252,6 +252,13 @@ class _HomeState extends State<Home> {
   String countDetailNotice = '';
   String countDetailSearch = '';
   String countDetailFilter = 'all';
+
+  // 出貨對點：上傳出貨單（Excel／PDF／截圖）、看清單與狀態
+  List<Map<String, dynamic>> shipOrders = [];
+  bool shipLoading = false;
+  bool shipUploading = false;
+  String shipNotice = '';
+  String shipDate = '';
   String? savingCountLineId;
   Timer? _sessionTimer;
   bool _sessionCheckRunning = false;
@@ -1701,7 +1708,7 @@ class _HomeState extends State<Home> {
 
   @override
   Widget build(BuildContext context) {
-    final pages = [_workPage(), _createPage(), _bindPage(), _cardsPage(), _countsPage(), _restorePage()];
+    final pages = [_workPage(), _createPage(), _bindPage(), _cardsPage(), _countsPage(), _shipPage(), _restorePage()];
     return Scaffold(
       body: Row(children: [
         NavigationRail(
@@ -1710,6 +1717,7 @@ class _HomeState extends State<Home> {
           onDestinationSelected: (index) {
             setState(() => page = index);
             if (index == 4 && !countsLoading) _loadCounts();
+            if (index == 5 && !shipLoading) _loadShipOrders();
           },
           leading: const Padding(
             padding: EdgeInsets.all(20),
@@ -1721,6 +1729,7 @@ class _HomeState extends State<Home> {
             const NavigationRailDestination(icon: Icon(Icons.link), label: Text('綁條碼')),
             const NavigationRailDestination(icon: Icon(Icons.assignment_outlined), label: Text('選品資料卡')),
             const NavigationRailDestination(icon: Icon(Icons.fact_check_outlined), label: Text('盤點單')),
+            const NavigationRailDestination(icon: Icon(Icons.local_shipping_outlined), label: Text('出貨單')),
             const NavigationRailDestination(icon: Icon(Icons.history), label: Text('復原')),
           ],
           trailing: Expanded(child: Column(mainAxisAlignment: MainAxisAlignment.end, children: [
@@ -1906,6 +1915,312 @@ class _HomeState extends State<Home> {
                           subtitle: Text('已填 ${card.filledCount}／6${card.done ? ' · 已完成' : ''}'),
                           trailing: const Text('填卡'),
                           onTap: () => _openCard(card),
+                        );
+                      },
+                    ))),
+        ]),
+      );
+
+
+  // ================= 出貨對點 =================
+
+  static String _shipStatusColor(String status) => status;
+
+  Future<void> _loadShipOrders() async {
+    if (shipLoading) return;
+    setState(() { shipLoading = true; shipNotice = ''; });
+    try {
+      final result = await WorkbenchApi.call({'action': 'shipList', if (shipDate.isNotEmpty) 'date': shipDate});
+      if (result['ok'] != true) throw StateError('${result['error'] ?? '讀取失敗'}');
+      final list = ((result['orders'] as List?) ?? <dynamic>[]).map((row) => Map<String, dynamic>.from(row as Map)).toList();
+      if (!mounted) return;
+      setState(() {
+        shipOrders = list;
+        shipDate = '${result['date'] ?? shipDate}';
+        shipNotice = list.isEmpty ? '這天還沒有出貨單，請按「上傳出貨單」。' : '';
+      });
+    } catch (e) {
+      if (mounted) setState(() => shipNotice = '讀取出貨單失敗：$e');
+    } finally {
+      if (mounted) setState(() => shipLoading = false);
+    }
+  }
+
+  /// 把 PDF 的每一頁轉成 JPEG（用 Windows 內建 PDF 引擎），再交給後端讀單
+  Future<List<List<int>>> _renderPdfPages(String pdfPath) async {
+    final outDir = '${Directory.systemTemp.path}\\cubelv_pdf_${DateTime.now().millisecondsSinceEpoch}';
+    final script = ([
+      r"$ErrorActionPreference = 'Stop'",
+      r"Add-Type -AssemblyName System.Runtime.WindowsRuntime",
+      r"$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]",
+      r"$asTaskAction = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncAction' })[0]",
+      r"function AwaitOp($op, $type) { $t = $asTaskGeneric.MakeGenericMethod($type).Invoke($null, @($op)); $t.Wait(-1) | Out-Null; return $t.Result }",
+      r"function AwaitAct($op) { $t = $asTaskAction.Invoke($null, @($op)); $t.Wait(-1) | Out-Null }",
+      r"[Windows.Storage.StorageFile,Windows.Storage,ContentType=WindowsRuntime] | Out-Null",
+      r"[Windows.Data.Pdf.PdfDocument,Windows.Data.Pdf,ContentType=WindowsRuntime] | Out-Null",
+      r"[Windows.Storage.StorageFolder,Windows.Storage,ContentType=WindowsRuntime] | Out-Null",
+      r"$file = AwaitOp ([Windows.Storage.StorageFile]::GetFileFromPathAsync('__PDF__')) ([Windows.Storage.StorageFile])",
+      r"$pdf = AwaitOp ([Windows.Data.Pdf.PdfDocument]::LoadFromFileAsync($file)) ([Windows.Data.Pdf.PdfDocument])",
+      r"New-Item -ItemType Directory -Force -Path '__OUT__' | Out-Null",
+      r"$folder = AwaitOp ([Windows.Storage.StorageFolder]::GetFolderFromPathAsync('__OUT__')) ([Windows.Storage.StorageFolder])",
+      r"for ($i = 0; $i -lt $pdf.PageCount; $i++) {",
+      r"  $page = $pdf.GetPage($i)",
+      r"  $name = 'page_' + ($i + 1).ToString('000') + '.jpg'",
+      r"  $outFile = AwaitOp ($folder.CreateFileAsync($name, [Windows.Storage.CreationCollisionOption]::ReplaceExisting)) ([Windows.Storage.StorageFile])",
+      r"  $stream = AwaitOp ($outFile.OpenAsync([Windows.Storage.FileAccessMode]::ReadWrite)) ([Windows.Storage.Streams.IRandomAccessStream])",
+      r"  $opts = New-Object Windows.Data.Pdf.PdfPageRenderOptions",
+      r"  $opts.DestinationWidth = 1600",
+      r"  AwaitAct ($page.RenderToStreamAsync($stream, $opts))",
+      r"  AwaitAct ($stream.FlushAsync())",
+      r"  $stream.Dispose()",
+      r"  $page.Dispose()",
+      r"}",
+    ].join('\n')).replaceAll('__PDF__', pdfPath.replaceAll("'", "''")).replaceAll('__OUT__', outDir.replaceAll("'", "''"));
+    try {
+      final result = await Process.run('powershell', ['-NoProfile', '-STA', '-ExecutionPolicy', 'Bypass', '-Command', script]);
+      if (result.exitCode != 0) return [];
+      final dir = Directory(outDir);
+      if (!dir.existsSync()) return [];
+      final files = dir.listSync().whereType<File>().where((f) => f.path.toLowerCase().endsWith('.jpg')).toList()
+        ..sort((a, b) => a.path.compareTo(b.path));
+      final pages = <List<int>>[];
+      for (final f in files) {
+        pages.add(await f.readAsBytes());
+      }
+      try { dir.deleteSync(recursive: true); } catch (_) {}
+      return pages;
+    } catch (_) {
+      return [];
+    }
+  }
+
+  Future<void> _pushShipDoc(String fileName, String mimeType, List<int> bytes) async {
+    final result = await WorkbenchApi.call({
+      'action': 'shipUploadDoc',
+      'fileName': fileName,
+      'mimeType': mimeType,
+      'contentBase64': base64Encode(bytes),
+    });
+    if (result['ok'] != true) throw StateError('${result['error'] ?? '上傳失敗'}');
+  }
+
+  Future<void> _uploadShipFiles() async {
+    if (shipUploading) return;
+    try {
+      final picked = await FilePicker.platform.pickFiles(
+        type: FileType.custom,
+        allowedExtensions: ['xlsx', 'pdf', 'png', 'jpg', 'jpeg'],
+        allowMultiple: true,
+      );
+      if (picked == null || picked.files.isEmpty) return;
+      setState(() { shipUploading = true; shipNotice = '正在讀取出貨單…'; });
+      final lines = <String>[];
+      final errors = <String>[];
+      for (final file in picked.files) {
+        final path = file.path;
+        if (path == null || path.isEmpty) continue;
+        final ext = (file.extension ?? '').toLowerCase();
+        final name = file.name;
+        try {
+          if (ext == 'pdf') {
+            final pages = await _renderPdfPages(path);
+            if (pages.isEmpty) {
+              errors.add('$name：PDF 轉圖片失敗，請改上傳列印前的畫面截圖');
+              continue;
+            }
+            for (var i = 0; i < pages.length; i++) {
+              await _pushShipDoc('$name 第${i + 1}頁', 'image/jpeg', pages[i]);
+            }
+            lines.add('$name：讀了 ${pages.length} 頁');
+          } else if (ext == 'xlsx') {
+            final bytes = await File(path).readAsBytes();
+            await _pushShipDoc(name, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', bytes);
+            lines.add('$name');
+          } else {
+            final bytes = await File(path).readAsBytes();
+            await _pushShipDoc(name, ext == 'png' ? 'image/png' : 'image/jpeg', bytes);
+            lines.add('$name');
+          }
+        } catch (e) {
+          errors.add('$name：$e');
+        }
+      }
+      await _loadShipOrders();
+      if (!mounted) return;
+      final message = [
+        if (lines.isNotEmpty) '已上傳：${lines.join('、')}',
+        if (errors.isNotEmpty) '沒讀成的：${errors.join('；')}',
+      ].join('　');
+      setState(() => shipNotice = message);
+      _message(message);
+    } catch (e) {
+      if (mounted) setState(() => shipNotice = '上傳失敗：$e');
+    } finally {
+      if (mounted) setState(() => shipUploading = false);
+    }
+  }
+
+  Future<void> _captureShipScreen() async {
+    if (shipUploading) return;
+    setState(() { shipUploading = true; shipNotice = '正在截取目前畫面…'; });
+    try {
+      final shot = await _captureScreenJpeg();
+      if (shot == null) {
+        setState(() => shipNotice = '抓截圖失敗：畫面截不下來（請確認這台電腦不是鎖定畫面）');
+        return;
+      }
+      final now = DateTime.now();
+      final stamp = '${now.month}${now.day}_${now.hour}${now.minute}${now.second}';
+      await _pushShipDoc('出貨單畫面_$stamp.jpg', 'image/jpeg', shot);
+      await _loadShipOrders();
+      if (mounted) setState(() => shipNotice = '已上傳目前的出貨單畫面，請確認清單。');
+    } catch (e) {
+      if (mounted) setState(() => shipNotice = '上傳截圖失敗：$e');
+    } finally {
+      if (mounted) setState(() => shipUploading = false);
+    }
+  }
+
+  Color _shipStatusTint(String status) {
+    switch (status) {
+      case '確認可出貨': return Colors.green;
+      case '有差異': return Colors.red;
+      case '待確認': return Colors.orange;
+      default: return brand;
+    }
+  }
+
+  String _shipLineWord(Map<String, dynamic> line) {
+    final status = '${line['status'] ?? 'pending'}';
+    switch (status) {
+      case 'ok': return '符合';
+      case 'mismatch': return '不符';
+      case 'uncertain': return '待補確認';
+      default: return '待核對';
+    }
+  }
+
+  String shipTitle(Map<String, dynamic> order) {
+    final sn = '${order['orderSn'] ?? ''}';
+    final pkg = '${order['packageNo'] ?? ''}';
+    return pkg.isEmpty ? '出貨單 $sn' : '出貨單 $sn package $pkg';
+  }
+
+  void _showShipOrder(Map<String, dynamic> order) {
+    final lines = ((order['lines'] as List?) ?? <dynamic>[]).map((one) => Map<String, dynamic>.from(one as Map)).toList();
+    showDialog<void>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: Text(shipTitle(order)),
+        content: SizedBox(
+          width: 720,
+          child: SingleChildScrollView(
+            child: Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: [
+              Row(children: [
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                  decoration: BoxDecoration(color: _shipStatusTint('${order['status']}').withValues(alpha: 0.12), borderRadius: BorderRadius.circular(999)),
+                  child: Text('${order['status']}', style: TextStyle(fontSize: 12, color: _shipStatusTint('${order['status']}'), fontWeight: FontWeight.w600)),
+                ),
+                const SizedBox(width: 8),
+                Text('出貨日 ${order['shipDate'] ?? ''}', style: const TextStyle(fontSize: 12, color: Colors.black54)),
+              ]),
+              if ('${order['buyerNote'] ?? ''}'.isNotEmpty) Padding(padding: const EdgeInsets.only(top: 8), child: Text('買家備註：${order['buyerNote']}', style: const TextStyle(fontSize: 13))),
+              const SizedBox(height: 12),
+              ...lines.map((line) {
+                final code = '${line['optionCode'] ?? line['code'] ?? ''}';
+                final matched = '${line['matchedCode'] ?? ''}';
+                final before = line['stockBefore'];
+                final after = line['stockAfter'];
+                final stockText = before == null ? '' : '　庫存 $before → $after';
+                return Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 6),
+                  child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                    Text('${line['name'] ?? ''}　×${line['qty'] ?? ''}', style: const TextStyle(fontWeight: FontWeight.w600)),
+                    Text('貨號 $code' + (('${line['spec'] ?? ''}').isEmpty ? '' : ' · ${line['spec']}') + ' · 商品檔：${matched.isEmpty ? '找不到' : matched}', style: const TextStyle(fontSize: 12, color: Colors.black54)),
+                    Builder(builder: (_) {
+                      final reason = '${line['reason'] ?? ''}';
+                      final st = '${line['status'] ?? ''}';
+                      final color = st == 'ok' ? Colors.green : (st == 'mismatch' ? Colors.red : Colors.orange);
+                      return Text('核對：${_shipLineWord(line)}${reason.isEmpty ? '' : '（$reason）'}$stockText', style: TextStyle(fontSize: 12, color: color));
+                    }),
+                  ]),
+                );
+              }),
+              if (line0Safe(order).isNotEmpty) Padding(padding: const EdgeInsets.only(top: 8), child: Text(line0Safe(order), style: const TextStyle(fontSize: 12, color: Colors.black54))),
+            ]),
+          ),
+        ),
+        actions: [
+          TextButton(onPressed: () { Navigator.pop(dialogContext); _loadShipOrders().then((_) { if (mounted) setState(() {}); }); }, child: const Text('重新整理')),
+          FilledButton(onPressed: () => Navigator.pop(dialogContext), child: const Text('關閉')),
+        ],
+      ),
+    );
+  }
+
+  String line0Safe(Map<String, dynamic> order) {
+    final verify = order['verify'];
+    if (verify is Map) return '${verify['summary'] ?? ''}';
+    return '';
+  }
+
+  Widget _shipPage() => Padding(
+        padding: const EdgeInsets.all(24),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Row(children: [
+            Text('出貨單', style: Theme.of(context).textTheme.headlineMedium),
+            const SizedBox(width: 12),
+            Text('${shipDate.isEmpty ? '' : '出貨日 $shipDate · '}手機拍照對點、全部符合會自動標「確認可出貨」並扣庫存', style: const TextStyle(color: Colors.black54)),
+            const Spacer(),
+            OutlinedButton.icon(onPressed: shipLoading ? null : _loadShipOrders, icon: const Icon(Icons.refresh), label: const Text('重新整理')),
+            const SizedBox(width: 8),
+            OutlinedButton.icon(onPressed: shipUploading ? null : _captureShipScreen, icon: const Icon(Icons.screenshot_monitor), label: const Text('抓目前畫面')),
+            const SizedBox(width: 8),
+            FilledButton.icon(onPressed: shipUploading ? null : _uploadShipFiles, icon: const Icon(Icons.upload_file), label: const Text('上傳出貨單（Excel／PDF／圖片）')),
+          ]),
+          const SizedBox(height: 8),
+          if (shipUploading) const LinearProgressIndicator(),
+          if (shipNotice.isNotEmpty) Padding(padding: const EdgeInsets.only(top: 6), child: Text(shipNotice, style: const TextStyle(color: Colors.black54))),
+          const SizedBox(height: 10),
+          Expanded(child: Card(child: shipLoading && shipOrders.isEmpty
+              ? const Center(child: CircularProgressIndicator())
+              : shipOrders.isEmpty
+                  ? const Center(child: Text('今天還沒有出貨單。上傳蝦皮匯出的出貨單 Excel、PDF，或出貨單列印前的截圖。'))
+                  : ListView.separated(
+                      padding: const EdgeInsets.all(12),
+                      itemCount: shipOrders.length,
+                      separatorBuilder: (_, __) => const Divider(height: 1),
+                      itemBuilder: (context, index) {
+                        final order = shipOrders[index];
+                        final lines = ((order['lines'] as List?) ?? <dynamic>[]).map((one) => Map<String, dynamic>.from(one as Map)).toList();
+                        final status = '${order['status'] ?? ''}';
+                        final tint = _shipStatusTint(status);
+                        final summary = lines.map((line) => '${line['name'] ?? ''} ×${line['qty'] ?? ''}（${_shipLineWord(line)}）').join('、');
+                        return InkWell(
+                          onTap: () => _showShipOrder(order),
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 6),
+                            child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                              Icon(status == '確認可出貨' ? Icons.check_circle : status == '有差異' ? Icons.error_outline : Icons.local_shipping_outlined, color: tint),
+                              const SizedBox(width: 10),
+                              Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                                Row(children: [
+                                  Text(shipTitle(order).replaceFirst('出貨單 ', ''), style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w700)),
+                                  const SizedBox(width: 8),
+                                  Container(
+                                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                                    decoration: BoxDecoration(color: tint.withValues(alpha: 0.12), borderRadius: BorderRadius.circular(999)),
+                                    child: Text(status, style: TextStyle(fontSize: 12, color: tint, fontWeight: FontWeight.w600)),
+                                  ),
+                                ]),
+                                const SizedBox(height: 4),
+                                Text(summary, style: const TextStyle(fontSize: 12, color: Colors.black54)),
+                                if ('${order['buyerNote'] ?? ''}'.isNotEmpty) Padding(padding: const EdgeInsets.only(top: 2), child: Text('買家備註：${order['buyerNote']}', style: const TextStyle(fontSize: 12, color: Colors.black54))),
+                              ])),
+                              const Icon(Icons.chevron_right, size: 18, color: Colors.black45),
+                            ]),
+                          ),
                         );
                       },
                     ))),
