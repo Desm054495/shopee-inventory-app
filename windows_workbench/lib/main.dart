@@ -1924,8 +1924,6 @@ class _HomeState extends State<Home> {
 
   // ================= 出貨對點 =================
 
-  static String _shipStatusColor(String status) => status;
-
   Future<void> _loadShipOrders() async {
     if (shipLoading) return;
     setState(() { shipLoading = true; shipNotice = ''; });
