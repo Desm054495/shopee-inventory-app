@@ -16,7 +16,7 @@ const brand = Color(0xFF246B5E);
 const _secureStorage = FlutterSecureStorage();
 
 /// Windows 作業台版本，發新版時一起改。
-const String appVersion = '0.3.10';
+const String appVersion = '0.3.11';
 int _asInt(Object? value) => int.tryParse('${value ?? ''}') ?? double.tryParse('${value ?? ''}')?.round() ?? 0;
 double _asDouble(Object? value) => double.tryParse('${value ?? ''}') ?? 0;
 
@@ -572,7 +572,7 @@ class _HomeState extends State<Home> {
       } catch (_) {
         // 記錄失敗不影響已經打開的網頁
       }
-      _message('已打開連結；在商品頁按截圖熱鍵（Ctrl+Shift+S），回來按「收回截圖並讀價」。');
+      _message('已打開連結；截好畫面後按「抓截圖」，或按截圖熱鍵（Ctrl+Shift+S）後按「收回截圖並讀價」。');
     } catch (error) {
       _message('打不開連結：$error');
     }
@@ -618,6 +618,88 @@ class _HomeState extends State<Home> {
       return parts.join('，');
     } catch (error) {
       return '收回截圖失敗：$error';
+    }
+  }
+
+  /// 在自己電腦抓目前畫面（全部螢幕）成 JPEG：用 Windows 內建的 PowerShell 截圖，不裝額外套件
+  Future<List<int>?> _captureScreenJpeg() async {
+    final ts = DateTime.now().millisecondsSinceEpoch;
+    final path = '${Directory.systemTemp.path}\\cubelv_shot_$ts.jpg';
+    final script = <String>[
+      'Add-Type -AssemblyName System.Windows.Forms',
+      'Add-Type -AssemblyName System.Drawing',
+      'try {',
+      "  Add-Type @'",
+      'using System.Runtime.InteropServices;',
+      'public class CubelvDpi { [DllImport("user32.dll")] public static extern bool SetProcessDPIAware(); }',
+      "'@",
+      '  [CubelvDpi]::SetProcessDPIAware() | Out-Null',
+      '} catch {}',
+      r'$bounds = [System.Windows.Forms.SystemInformation]::VirtualScreen',
+      r'$bmp = New-Object System.Drawing.Bitmap $bounds.Width, $bounds.Height',
+      r'$g = [System.Drawing.Graphics]::FromImage($bmp)',
+      r'$g.CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size)',
+      r'$g.Dispose()',
+      r'$max = 1600',
+      r'$w = $bmp.Width; $h = $bmp.Height',
+      r'if ([Math]::Max($w, $h) -gt $max) {',
+      r'  $ratio = $max / [Math]::Max($w, $h)',
+      r'  $nw = [int]($w * $ratio); $nh = [int]($h * $ratio)',
+      r'  $resized = New-Object System.Drawing.Bitmap $nw, $nh',
+      r'  $g2 = [System.Drawing.Graphics]::FromImage($resized)',
+      r'  $g2.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic',
+      r'  $g2.DrawImage($bmp, 0, 0, $nw, $nh)',
+      r'  $g2.Dispose(); $bmp.Dispose(); $bmp = $resized',
+      r'}',
+      r"$codec = [System.Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() | Where-Object { $_.MimeType -eq 'image/jpeg' }",
+      r'$params = New-Object System.Drawing.Imaging.EncoderParameters 1',
+      r'$params.Param[0] = New-Object System.Drawing.Imaging.EncoderParameter ([System.Drawing.Imaging.Encoder]::Quality, [long]85)',
+      r"$bmp.Save('__PATH__', $codec, $params)",
+      r'$bmp.Dispose()',
+      r"Write-Output 'ok'",
+    ].join('\n').replaceAll('__PATH__', path.replaceAll("'", "''"));
+    try {
+      final result = await Process.run('powershell', ['-NoProfile', '-STA', '-ExecutionPolicy', 'Bypass', '-Command', script]);
+      if (result.exitCode != 0) return null;
+      final file = File(path);
+      if (!file.existsSync()) return null;
+      final bytes = await file.readAsBytes();
+      try { await file.delete(); } catch (_) {}
+      if (bytes.isEmpty) return null;
+      return bytes;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// 抓截圖：先把這筆商品記成剛點開（截圖才會對到它），截目前畫面、傳到雲端截圖佇列，再收回來讀價
+  Future<String> _captureAndRead(StockItem item) async {
+    try {
+      final linkedAt = DateTime.now().millisecondsSinceEpoch;
+      try {
+        await WorkbenchApi.call({'action': 'recordShotLink', 'itemId': item.id, 'code': item.code, 'at': linkedAt});
+      } catch (_) {
+        // 記錄對應失敗不擋截圖
+      }
+      final shot = await _captureScreenJpeg();
+      if (shot == null) return '抓截圖失敗：畫面截不下來（請確認這台電腦不是鎖定畫面）';
+      final now = DateTime.now().millisecondsSinceEpoch;
+      final upload = await WorkbenchApi.call({
+        'action': 'uploadShot',
+        'imageBase64': base64Encode(shot),
+        'mimeType': 'image/jpeg',
+        'ts': now > linkedAt ? now : linkedAt + 1,
+        'source': 'windows',
+        'name': 'shot_windows_$now.jpg',
+        'pageTitle': item.name,
+        'operator': 'Windows作業台',
+      });
+      if (upload['ok'] != true) return '抓截圖失敗：${upload['error'] ?? '截圖沒存進雲端'}';
+      final message = await _syncShotsFromCloud();
+      if (message.startsWith('收回截圖失敗')) return message;
+      return '已抓截圖並讀價：$message';
+    } catch (error) {
+      return '抓截圖失敗：$error';
     }
   }
 
@@ -759,6 +841,15 @@ class _HomeState extends State<Home> {
             ),
             OutlinedButton.icon(
               onPressed: () async {
+                final message = await _captureAndRead(item);
+                updateDialog(() {});
+                _message(message);
+              },
+              icon: const Icon(Icons.screenshot_monitor, size: 18),
+              label: const Text('抓截圖'),
+            ),
+            OutlinedButton.icon(
+              onPressed: () async {
                 final message = await _syncShotsFromCloud();
                 updateDialog(() {});
                 _message(message);
@@ -773,7 +864,7 @@ class _HomeState extends State<Home> {
             child: Text(
               item.buyPrice > 0 || item.buyPriceStatus != '未比價'
                   ? '通路價：${item.buyPrice > 0 ? '${item.buyCurrency.isEmpty ? '' : '${item.buyCurrency} '}${item.buyPrice % 1 == 0 ? item.buyPrice.toStringAsFixed(0) : item.buyPrice}' : '—'}｜${item.buyPriceStatus}${item.buyPriceNote.isEmpty ? '' : '\n${item.buyPriceNote}'}'
-                  : '尚未比價；打開連結後用電腦截圖熱鍵（Ctrl+Shift+S）截圖，再按「收回截圖並讀價」。',
+                  : '尚未比價；打開連結後按「抓截圖」抓目前畫面（或用截圖熱鍵 Ctrl+Shift+S），再按「收回截圖並讀價」。',
               style: const TextStyle(fontSize: 12, color: Colors.black54),
             ),
           ),
@@ -1398,11 +1489,11 @@ class _HomeState extends State<Home> {
       _message('這張盤點單目前是「${sheet.status}」，不能再改數量');
       return;
     }
-    final controller = TextEditingController(text: line.countedQty == null ? '' : '${line.countedQty}');
+    final controller = TextEditingController(text: '${line.countedQty ?? line.systemQty}');
     final action = await showDialog<String>(
       context: context,
       builder: (dialogContext) => AlertDialog(
-        title: const Text('填實盤數量'),
+        title: const Text('填數量／標記已盤點'),
         content: SizedBox(width: 360, child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
           Text(line.name.isEmpty ? line.code : line.name, style: const TextStyle(fontWeight: FontWeight.w600)),
           const SizedBox(height: 2),
@@ -1416,6 +1507,9 @@ class _HomeState extends State<Home> {
             decoration: const InputDecoration(labelText: '實盤數量', hintText: '0', border: OutlineInputBorder()),
             onSubmitted: (_) => Navigator.pop(dialogContext, 'save'),
           ),
+          const SizedBox(height: 6),
+          Text(line.countedQty == null ? '已先帶入系統數量 ${line.systemQty}，直接按儲存就標記已盤點。' : '改完數量按儲存。',
+              style: const TextStyle(fontSize: 12, color: Colors.black54)),
         ])),
         actions: [
           if (line.countedQty != null)
@@ -1453,7 +1547,7 @@ class _HomeState extends State<Home> {
         final summaryRaw = result['summary'];
         if (summaryRaw is Map) sheet.applySummary(Map<String, dynamic>.from(summaryRaw));
       });
-      _message(qty == null ? '已清除，回到未盤' : '已記下 ${line.name.isEmpty ? line.code : line.name}：實盤 $qty');
+      _message(qty == null ? '已清除，回到未盤' : '已盤點 ${line.name.isEmpty ? line.code : line.name}：實盤 $qty');
     } catch (e) {
       _message('儲存失敗：$e');
     } finally {
@@ -2061,7 +2155,7 @@ class _HomeState extends State<Home> {
                         ),
                         trailing: Row(mainAxisSize: MainAxisSize.min, children: [
                           Text(
-                            line.countedQty == null ? '未盤' : '實盤 ${line.countedQty}',
+                            line.countedQty == null ? '未盤' : '已盤點 ${line.countedQty}',
                             style: TextStyle(fontWeight: FontWeight.w600, color: line.countedQty == null ? Colors.black45 : brand),
                           ),
                           const SizedBox(width: 12),
@@ -2071,7 +2165,7 @@ class _HomeState extends State<Home> {
                                 ? const Center(child: SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2)))
                                 : OutlinedButton(
                                     onPressed: savingCountLineId == null && editable ? () => _editCountQty(line) : null,
-                                    child: const Text('填數量'),
+                                    child: Text(line.countedQty == null ? '標記已盤點' : '改數量'),
                                   ),
                           ),
                         ]),
