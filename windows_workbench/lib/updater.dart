@@ -8,6 +8,8 @@ import 'dart:io';
 /// 之前用 Inno Setup 安裝程式更新時，使用者的防毒（Avira）會把安裝程式判斷成
 /// 會亂倒檔案的程式並把剛裝好的程式檔案刪掉，結果只剩「解除安裝」、程式不見了。
 /// 下載完一定對 GitHub 提供的 SHA-256 檢查碼驗過才套用；沒有壓縮檔時才退回舊的安裝程式。
+/// 下載檔、更新腳本與結果紀錄都放在 %LOCALAPPDATA%\WindowsWorkbenchUpdate，
+/// 下一次開啟時讀結果檔告訴使用者更新成功或失敗在哪一步。
 class WorkbenchAsset {
   const WorkbenchAsset({
     required this.name,
@@ -73,12 +75,42 @@ class WorkbenchUpdateInfo {
 
 class WorkbenchUpdater {
   /// 目前版本：發新版時跟著改，CI 打 tag 用 workbench-v<這裡的版本>。
-  static const currentVersion = '0.3.12';
+  static const currentVersion = '0.3.13';
   static const releasesPage =
       'https://github.com/Desm054495/shopee-inventory-app/releases/latest';
   static const _api =
       'https://api.github.com/repos/Desm054495/shopee-inventory-app/releases/latest';
   static const exeName = 'windows_product_workbench.exe';
+
+  static String get _sep => Platform.pathSeparator;
+
+  /// 下載檔、更新腳本與結果紀錄放這裡（不放在會被清掉的系統暫存）。
+  static String get updateRootPath {
+    final local = Platform.environment['LOCALAPPDATA'];
+    if (local != null && local.trim().isNotEmpty) {
+      return '$local${_sep}WindowsWorkbenchUpdate';
+    }
+    return '${Directory.systemTemp.path}${_sep}WindowsWorkbenchUpdate';
+  }
+
+  static String get resultPath => '$updateRootPath${_sep}result.txt';
+  static String get logPath => '$updateRootPath${_sep}update.log';
+
+  /// 讀上次更新結果（有就刪掉，只講一次）：ok|時間 或 failed|原因。
+  static Future<String?> consumeResult() async {
+    try {
+      final file = File(resultPath);
+      if (!file.existsSync()) return null;
+      final text = await file.readAsString();
+      try {
+        file.deleteSync();
+      } catch (_) {}
+      final trimmed = text.replaceAll('\uFEFF', '').trim();
+      return trimmed.isEmpty ? null : trimmed;
+    } catch (_) {
+      return null;
+    }
+  }
 
   /// 從 tag 取出 X.Y.Z，例如 workbench-v0.3.2 -> 0.3.2。
   static String normalize(String raw) {
@@ -140,12 +172,19 @@ class WorkbenchUpdater {
     }
   }
 
-  /// 下載更新檔到系統暫存目錄，回傳存檔路徑。
+  /// 下載更新檔到固定的更新資料夾，回傳存檔路徑。
   /// 下載完會核對檔案大小與 GitHub 附的 SHA-256 檢查碼，對不上就丟出錯誤、不套用。
   static Future<String> download(WorkbenchAsset asset,
       {void Function(int received, int total)? onProgress}) async {
-    final dir = await Directory.systemTemp.createTemp('workbench_update_');
-    final savePath = '${dir.path}${Platform.pathSeparator}${asset.name}';
+    final dir = Directory(updateRootPath);
+    if (!dir.existsSync()) dir.createSync(recursive: true);
+    final savePath = '${dir.path}$_sep${asset.name}';
+    final previous = File(savePath);
+    if (previous.existsSync()) {
+      try {
+        previous.deleteSync();
+      } catch (_) {}
+    }
     final client = HttpClient()..connectionTimeout = const Duration(seconds: 30);
     try {
       final request = await client.getUrl(Uri.parse(asset.url));
@@ -210,10 +249,10 @@ class WorkbenchUpdater {
     return hex.toLowerCase();
   }
 
-  /// 把更新壓縮檔解到暫存資料夾，回傳放著新版程式的資料夾。
+  /// 把更新壓縮檔解到更新資料夾裡的 extracted，回傳放著新版程式的資料夾。
   static Future<String> extractPortable(String zipPath) async {
-    final parent = File(zipPath).parent;
-    final dest = Directory('${parent.path}${Platform.pathSeparator}extracted');
+    final rootPath = updateRootPath;
+    final dest = Directory('$rootPath${_sep}extracted');
     if (dest.existsSync()) dest.deleteSync(recursive: true);
     dest.createSync(recursive: true);
     final escapedZip = zipPath.replaceAll("'", "''");
@@ -229,13 +268,13 @@ class WorkbenchUpdater {
       throw Exception('解開更新檔失敗：${result.stderr}');
     }
     final root = Directory(dest.path);
-    if (File('${root.path}${Platform.pathSeparator}$exeName').existsSync()) {
+    if (File('${root.path}$_sep$exeName').existsSync()) {
       return root.path;
     }
     // 壓縮檔裡多包了一層資料夾時，往裡面找主程式。
     for (final entity in root.listSync()) {
       if (entity is Directory) {
-        final candidate = '${entity.path}${Platform.pathSeparator}$exeName';
+        final candidate = '${entity.path}$_sep$exeName';
         if (File(candidate).existsSync()) return entity.path;
       }
     }
@@ -244,39 +283,99 @@ class WorkbenchUpdater {
 
   /// 用解開的新版檔案覆蓋目前程式資料夾，再重新開啟作業台。
   ///
-  /// 會先寫一支 PowerShell 腳本到暫存資料夾，等這個程式結束後才覆蓋檔案
-  ///（程式還開著時 exe 與 DLL 被鎖住，不能直接蓋），蓋完自動啟動新版。
+  /// 更新腳本放在固定的更新資料夾（不放系統暫存，避免被防毒清掉），
+  /// 等作業台結束後才覆蓋（程式還開著時 exe 與 DLL 被鎖住不能蓋）。
+  /// robocopy 失敗會重試，再不行就一個檔一個檔用 Copy-Item 覆蓋；
+  /// 結果寫進 result.txt，下次開啟時顯示給使用者看。
   static Future<void> applyPortableUpdate(String sourceDir) async {
-    final sep = Platform.pathSeparator;
+    final sep = _sep;
     final exePath = Platform.resolvedExecutable;
     final appDir = File(exePath).parent.path;
-    final stamp = DateTime.now().millisecondsSinceEpoch;
-    final scriptDir = await Directory.systemTemp.createTemp('workbench_apply_');
-    final scriptPath = '${scriptDir.path}${sep}apply_update_$stamp.ps1';
-    final logPath = '${scriptDir.path}${sep}update.log';
-    final script = '''
-\$ErrorActionPreference = 'Continue'
-\$log = '$logPath'
-Add-Content -LiteralPath \$log -Value ("[{0}] 開始套用更新（等待程式關閉）pid={1}" -f (Get-Date), \$args[0])
-\$deadline = (Get-Date).AddSeconds(60)
-while ((Get-Date) -lt \$deadline) {
-  \$p = Get-Process -Id ([int]\$args[0]) -ErrorAction SilentlyContinue
-  if (-not \$p) { break }
-  Start-Sleep -Milliseconds 300
+    final rootDir = Directory(updateRootPath);
+    if (!rootDir.existsSync()) rootDir.createSync(recursive: true);
+    final scriptPath = '$updateRootPath${sep}apply_update.ps1';
+    final scriptTemplate = r'''
+$ErrorActionPreference = 'Continue'
+$log = '__LOG__'
+$resultPath = '__RESULT__'
+function Log([string]$msg) {
+  Add-Content -LiteralPath $log -Value ("[{0}] {1}" -f (Get-Date -Format 'MM-dd HH:mm:ss'), $msg) -Encoding UTF8
 }
-Start-Sleep -Milliseconds 1000
-robocopy \$args[1] \$args[2] /E /R:5 /W:1 /NFL /NDL /NJH /NJS /NP | Out-Null
-\$code = \$LASTEXITCODE
-Add-Content -LiteralPath \$log -Value ("[{0}] robocopy exit={1}" -f (Get-Date), \$code)
-Start-Process -FilePath (Join-Path \$args[2] \$args[3]) -WorkingDirectory \$args[2]
-if (\$code -lt 8) {
-  Start-Sleep -Seconds 3
-  Remove-Item -LiteralPath \$args[1] -Recurse -Force -ErrorAction SilentlyContinue
-  Add-Content -LiteralPath \$log -Value "更新完成"
+$source = $args[0]
+$dest = $args[1]
+$exe = $args[2]
+$appPid = 0
+[void][int]::TryParse([string]$args[3], [ref]$appPid)
+Log ("開始套用更新 pid={0} source={1} dest={2}" -f $appPid, $source, $dest)
+if (-not (Test-Path -LiteralPath (Join-Path $source $exe))) {
+  Log "更新檔裡找不到主程式，停止"
+  Set-Content -LiteralPath $resultPath -Value 'failed|更新檔裡找不到主程式' -Encoding UTF8
+  exit 1
+}
+if ($appPid -gt 0) {
+  $deadline = (Get-Date).AddSeconds(120)
+  while ((Get-Date) -lt $deadline) {
+    $p = Get-Process -Id $appPid -ErrorAction SilentlyContinue
+    if (-not $p) { break }
+    Start-Sleep -Milliseconds 250
+  }
+  Log ("等待舊程式關閉完成：還在執行={0}" -f ([bool](Get-Process -Id $appPid -ErrorAction SilentlyContinue)))
+}
+Start-Sleep -Milliseconds 900
+$ok = $false
+$detail = ''
+for ($i = 1; $i -le 5; $i++) {
+  & robocopy $source $dest /E /R:2 /W:1 /NFL /NDL /NJH /NJS /NP | Out-Null
+  $code = $LASTEXITCODE
+  Log ("第 {0} 次 robocopy exit={1}" -f $i, $code)
+  if ($code -lt 8) { $ok = $true; break }
+  Start-Sleep -Seconds 2
+}
+if (-not $ok) {
+  Log 'robocopy 沒過，改用逐檔覆蓋'
+  $failed = 0
+  $sourceLen = (Resolve-Path -LiteralPath $source).Path.Length
+  Get-ChildItem -LiteralPath $source -Recurse -File | ForEach-Object {
+    $rel = $_.FullName.Substring($sourceLen).TrimStart('\')
+    $target = Join-Path $dest $rel
+    $parent = Split-Path $target -Parent
+    if (-not (Test-Path -LiteralPath $parent)) { New-Item -ItemType Directory -Force -Path $parent | Out-Null }
+    try {
+      Copy-Item -LiteralPath $_.FullName -Destination $target -Force -ErrorAction Stop
+    } catch {
+      $failed += 1
+      Log ("複製失敗 {0}：{1}" -f $rel, $_.Exception.Message)
+    }
+  }
+  Log ("逐檔覆蓋結果 failed={0}" -f $failed)
+  if ($failed -eq 0) { $ok = $true } else { $detail = "有 $failed 個檔案蓋不過去（可能被鎖住或被防毒擋下）" }
+}
+$srcExe = Join-Path $source $exe
+$dstExe = Join-Path $dest $exe
+if ($ok) {
+  try {
+    $srcSize = (Get-Item -LiteralPath $srcExe).Length
+    $dstSize = (Get-Item -LiteralPath $dstExe).Length
+    Log ("主程式大小 來源={0} 目的地={1}" -f $srcSize, $dstSize)
+    if ($srcSize -ne $dstSize) { $ok = $false; $detail = '主程式沒有換成新版（大小不符）' }
+  } catch {
+    $ok = $false
+    $detail = ("檢查主程式失敗：" + $_.Exception.Message)
+  }
+}
+if ($ok) {
+  Log '更新完成'
+  Set-Content -LiteralPath $resultPath -Value ("ok|" + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')) -Encoding UTF8
+  Start-Process -FilePath $dstExe -WorkingDirectory $dest
 } else {
-  Add-Content -LiteralPath \$log -Value "覆蓋檔案失敗，已重新開啟原本的程式"
+  Log ("更新失敗：" + $detail)
+  Set-Content -LiteralPath $resultPath -Value ("failed|" + $detail) -Encoding UTF8
+  if (Test-Path -LiteralPath $dstExe) { Start-Process -FilePath $dstExe -WorkingDirectory $dest }
 }
 ''';
+    final script = scriptTemplate
+        .replaceAll('__LOG__', logPath.replaceAll("'", "''"))
+        .replaceAll('__RESULT__', resultPath.replaceAll("'", "''"));
     // 加 UTF-8 BOM，Windows 內建的 PowerShell 5 才不會把中文當成別的編碼讀壞。
     await File(scriptPath).writeAsString('\uFEFF$script', flush: true);
     await Process.start(
@@ -289,10 +388,10 @@ if (\$code -lt 8) {
         'Hidden',
         '-File',
         scriptPath,
-        '$pid',
         sourceDir,
         appDir,
         exeName,
+        '$pid',
       ],
       mode: ProcessStartMode.detached,
     );

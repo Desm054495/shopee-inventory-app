@@ -16,7 +16,7 @@ const brand = Color(0xFF246B5E);
 const _secureStorage = FlutterSecureStorage();
 
 /// Windows 作業台版本，發新版時一起改。
-const String appVersion = '0.3.12';
+const String appVersion = '0.3.13';
 int _asInt(Object? value) => int.tryParse('${value ?? ''}') ?? double.tryParse('${value ?? ''}')?.round() ?? 0;
 double _asDouble(Object? value) => double.tryParse('${value ?? ''}') ?? 0;
 
@@ -298,7 +298,17 @@ class _HomeState extends State<Home> {
     super.initState();
     _loadLocal();
     _sessionTimer = Timer.periodic(const Duration(minutes: 1), (_) => _checkCentralSession());
-    WidgetsBinding.instance.addPostFrameCallback((_) => _checkUpdate(silent: true));
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      await _checkUpdate(silent: true);
+      final result = await WorkbenchUpdater.consumeResult();
+      if (result == null || !mounted) return;
+      if (result.startsWith('ok')) {
+        _message('已更新到 ${WorkbenchUpdater.currentVersion}');
+      } else {
+        final detail = result.contains('|') ? result.substring(result.indexOf('|') + 1) : result;
+        _message('上次自動更新沒有完成：$detail（紀錄在 ${WorkbenchUpdater.logPath}）');
+      }
+    });
   }
 
   @override
@@ -419,7 +429,7 @@ class _HomeState extends State<Home> {
       if (!mounted) return;
       setState(() { _downloading = false; _downloadProgress = 0; });
       if (portable != null) {
-        await WorkbenchUpdater.extractPortable(path);
+        final extractedDir = await WorkbenchUpdater.extractPortable(path);
         if (!mounted) return;
         final go = await showDialog<bool>(
           context: context,
@@ -434,8 +444,7 @@ class _HomeState extends State<Home> {
           ),
         );
         if (go == true) {
-          await WorkbenchUpdater.applyPortableUpdate(
-              '${File(path).parent.path}${Platform.pathSeparator}extracted');
+          await WorkbenchUpdater.applyPortableUpdate(extractedDir);
         } else {
           _message('新版檔案已準備好，可以再按「檢查更新」重新更新。');
         }
@@ -1574,7 +1583,9 @@ class _HomeState extends State<Home> {
     final audit = openCount?.isAuditMode == true;
     return countLines.where((line) {
       if (countDetailFilter == 'incomplete' || countDetailFilter == 'uncounted') {
-        if (line.completionLevel >= 4) return false;
+        if (line.countedQty != null || line.completionLevel >= 4) return false;
+      } else if (countDetailFilter == 'counted' || countDetailFilter == 'complete') {
+        if (line.countedQty == null && line.completionLevel < 4) return false;
       } else if (countDetailFilter == 'level0') {
         if (line.completionLevel != 0) return false;
       } else if (countDetailFilter == 'level1') {
@@ -1583,7 +1594,7 @@ class _HomeState extends State<Home> {
         if (line.completionLevel != 2) return false;
       } else if (countDetailFilter == 'level3') {
         if (line.completionLevel != 3) return false;
-      } else if (countDetailFilter == 'level4' || countDetailFilter == 'complete') {
+      } else if (countDetailFilter == 'level4') {
         if (line.completionLevel < 4) return false;
       } else if (countDetailFilter == 'diff') {
         if (audit || line.diff == null || line.diff == 0) return false;
@@ -2292,7 +2303,7 @@ class _HomeState extends State<Home> {
                               ]),
                               const SizedBox(height: 6),
                               Text(
-                                '第4級資料齊全 ${sheet.countedCount} / ${sheet.totalItems}（${_countPercent(sheet.countedCount, sheet.totalItems)}）',
+                                '已盤點 ${sheet.countedCount} / ${sheet.totalItems}（${_countPercent(sheet.countedCount, sheet.totalItems)}）· 按過已盤點 ${sheet.markedCount}',
                                 style: const TextStyle(fontSize: 12, color: Colors.black54),
                               ),
                               const SizedBox(height: 2),
@@ -2369,8 +2380,8 @@ class _HomeState extends State<Home> {
               ),
               const SizedBox(height: 8),
               Text(
-                '第4級資料齊全 ${sheet.countedCount} / ${sheet.totalItems}（${_countPercent(sheet.countedCount, sheet.totalItems)}） · 未補齊 ${sheet.uncounted}'
-                '${sheet.isAuditMode ? ' · 已盤查 ${countLines.where((one) => one.audited).length}' : ' · 差異 ${sheet.diffCount} 筆${sheet.diffCount > 0 ? '，合計 ${sheet.diffTotal > 0 ? '+' : ''}${sheet.diffTotal}' : ''}'}',
+                '已盤點 ${sheet.countedCount} / ${sheet.totalItems}（${_countPercent(sheet.countedCount, sheet.totalItems)}） · 未盤點 ${sheet.uncounted}'
+                '${sheet.isAuditMode ? ' · 已盤查 ${countLines.where((one) => one.audited).length}' : ' · 按過已盤點 ${sheet.markedCount} · 第4級資料齊全 ${sheet.level4Count} · 差異 ${sheet.diffCount} 筆${sheet.diffCount > 0 ? '，合計 ${sheet.diffTotal > 0 ? '+' : ''}${sheet.diffTotal}' : ''}'}',
                 style: const TextStyle(fontSize: 15, fontWeight: FontWeight.bold),
               ),
               const SizedBox(height: 4),
@@ -2380,7 +2391,7 @@ class _HomeState extends State<Home> {
               ),
               const SizedBox(height: 4),
               Text(
-                '完成度分級：第0級盤價完成（沒有編號）；第1級有商品編號；第2級有條碼＋商品編號；第3級有條碼＋商品編號＋照片；第4級所有資料補齊（編號、條碼、照片、品名、型號、採購價、售價、最低售價、購買連結），第4級完成就等同已盤點。進度看第4級件數。'
+                '已盤點＝按過「已盤點」記下實盤數量，或資料補齊到第4級（任一算已盤點）。完成度分級：第0級盤價完成（沒有編號）；第1級有商品編號；第2級有條碼＋商品編號；第3級有條碼＋商品編號＋照片；第4級所有資料補齊（編號、條碼、照片、品名、型號、採購價、售價、最低售價、購買連結）。'
                 '${sheet.isAuditMode ? '\n外店盤查：已盤查＝有照片可以對到本季採購價，且本季按過商品頁的「盤價完成」；不用填數量' : ''}',
                 style: const TextStyle(fontSize: 12, color: Colors.black54),
               ),
@@ -2395,7 +2406,12 @@ class _HomeState extends State<Home> {
           )),
           ChoiceChip(label: Text('全部 ${countLines.length}'), selected: countDetailFilter == 'all', onSelected: (_) => setState(() => countDetailFilter = 'all')),
           ChoiceChip(
-            label: Text('未補齊 ${countLines.where((one) => one.completionLevel < 4).length}'),
+            label: Text('已盤點 ${countLines.where((one) => one.countedQty != null || one.completionLevel >= 4).length}'),
+            selected: countDetailFilter == 'counted',
+            onSelected: (_) => setState(() => countDetailFilter = 'counted'),
+          ),
+          ChoiceChip(
+            label: Text('未盤點 ${countLines.where((one) => one.countedQty == null && one.completionLevel < 4).length}'),
             selected: countDetailFilter == 'incomplete',
             onSelected: (_) => setState(() => countDetailFilter = 'incomplete'),
           ),

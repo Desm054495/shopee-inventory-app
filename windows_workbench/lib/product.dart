@@ -409,6 +409,8 @@ class StockCountSheet {
     this.progressMode = 'qty',
     Map<int, int>? levelCounts,
     this.auditedCount = 0,
+    this.markedCount = 0,
+    this.level4Count = 0,
   }): levelCounts = levelCounts ?? {0: 0, 1: 0, 2: 0, 3: 0, 4: 0};
 
   final String id;
@@ -432,10 +434,14 @@ class StockCountSheet {
   final bool isCurrentSeason;
   /// qty 看實盤數量；audit 是外店盤查區，看有沒有確認盤查過
   final String progressMode;
-  /// 完成度分級件數（0～4 級）；進度看第 4 級（所有資料補齊）
+  /// 完成度分級件數（0～4 級）
   Map<int, int> levelCounts;
   /// 外店盤查區已盤查件數：資料補齊到第 4 級，或人工按過確認無誤／改過資料
   int auditedCount;
+  /// 按過「已盤點」記下實盤數量的件數
+  int markedCount;
+  /// 資料補齊到第 4 級的件數
+  int level4Count;
 
   bool get isAuditMode => progressMode == 'audit' || zoneFilter == 'external';
 
@@ -469,6 +475,8 @@ class StockCountSheet {
       progressMode: '${map['progressMode'] ?? ((map['zoneFilter'] ?? '') == 'external' ? 'audit' : 'qty')}',
       levelCounts: _toLevelCounts(map['levelCounts']),
       auditedCount: _int(map['auditedCount']),
+      markedCount: _int(map['markedCount']),
+      level4Count: _int(map['level4Count']),
     );
   }
 
@@ -482,6 +490,8 @@ class StockCountSheet {
     final levelsRaw = summary['levelCounts'];
     if (levelsRaw is Map) levelCounts = _toLevelCounts(levelsRaw);
     if (summary['auditedCount'] != null) auditedCount = _int(summary['auditedCount']);
+    if (summary['markedCount'] != null) markedCount = _int(summary['markedCount']);
+    if (summary['level4Count'] != null) level4Count = _int(summary['level4Count']);
   }
 }
 
