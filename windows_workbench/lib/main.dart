@@ -546,8 +546,11 @@ class _HomeState extends State<Home> {
         asset,
         onProgress: (received, total) {
           final totalBytes = total > 0 ? total : asset.size;
-          final ratio = totalBytes > 0 ? (received / totalBytes).clamp(0.0, 1.0) : null;
-          if (mounted && ratio != null) setState(() => _downloadProgress = ratio);
+          final double? ratio = totalBytes > 0 ? (received / totalBytes).clamp(0.0, 1.0).toDouble() : null;
+          if (mounted && ratio != null) {
+            final r = ratio;
+            setState(() => _downloadProgress = r);
+          }
           final pct = ratio == null ? '?' : (ratio * 100).toStringAsFixed(0);
           final mb = (received / 1048576).toStringAsFixed(1);
           final totalMb = totalBytes > 0 ? (totalBytes / 1048576).toStringAsFixed(1) : '?';
