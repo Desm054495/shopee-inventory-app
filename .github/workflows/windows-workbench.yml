@@ -1,17 +1,18 @@
 name: Windows 商品作業台
 on:
   push:
-    branches: [cubelv-cli-windows-product-workbench, cubelv-cli-windows-installable]
+    branches: [cubelv-cli-windows-product-workbench, cubelv-cli-windows-installable, cubelv-cli-central-workbench-auth-v2]
     paths:
       - 'windows_workbench/**'
       - '.github/workflows/windows-workbench.yml'
+    tags: ['workbench-v*']
   pull_request:
     paths:
       - 'windows_workbench/**'
       - '.github/workflows/windows-workbench.yml'
   workflow_dispatch:
 permissions:
-  contents: read
+  contents: write
 jobs:
   build-windows:
     runs-on: windows-latest
@@ -41,9 +42,30 @@ jobs:
       - name: 建置 Windows 執行檔
         working-directory: windows_workbench
         run: flutter build windows --release
-      - name: 下載官方 Visual C++ 執行階段
+      - name: 把 Visual C++ 執行階段 DLL 放進程式資料夾（安裝時不用再跑 VC 安裝程式）
         shell: pwsh
-        run: Invoke-WebRequest -Uri 'https://aka.ms/vs/17/release/vc_redist.x64.exe' -OutFile 'windows_workbench/installer/vc_redist.x64.exe'
+        run: |
+          $rel = 'windows_workbench/build/windows/x64/runner/Release'
+          $names = @('msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll', 'concrt140.dll')
+          $crt = $null
+          foreach ($root in @('C:\Program Files\Microsoft Visual Studio\2022', 'C:\Program Files (x86)\Microsoft Visual Studio\2022')) {
+            if (-not (Test-Path $root)) { continue }
+            $crt = Get-ChildItem $root -Recurse -Filter 'msvcp140.dll' -ErrorAction SilentlyContinue |
+              Where-Object { $_.FullName -match '\\x64\\Microsoft\.VC\d+\.CRT\\' } |
+              Sort-Object FullName -Descending | Select-Object -First 1
+            if ($crt) { break }
+          }
+          if (-not $crt -and (Test-Path 'C:\Windows\System32\msvcp140.dll')) {
+            $crt = Get-Item 'C:\Windows\System32\msvcp140.dll'
+          }
+          if (-not $crt) { throw '找不到 Visual C++ 執行階段 DLL（x64）' }
+          Write-Host "來源：$($crt.DirectoryName)"
+          foreach ($name in $names) {
+            $src = Join-Path $crt.DirectoryName $name
+            if (Test-Path $src) { Copy-Item $src (Join-Path $rel $name) -Force }
+          }
+          if (-not (Test-Path (Join-Path $rel 'msvcp140.dll'))) { throw 'Visual C++ 執行階段 DLL 沒有複製進程式資料夾' }
+          Get-ChildItem $rel -Filter '*.dll' | Select-Object -ExpandProperty Name
       - name: 編譯 Windows 安裝程式
         shell: pwsh
         run: |
@@ -52,15 +74,31 @@ jobs:
           if (-not (Test-Path $compiler)) { throw "找不到 Inno Setup 編譯器：$compiler" }
           & $compiler 'windows_workbench/installer/windows-workbench.iss'
           if ($LASTEXITCODE -ne 0) { throw "Inno Setup 編譯失敗，代碼：$LASTEXITCODE" }
+      - name: 打包免安裝版壓縮檔（一鍵更新用這個，不用執行安裝程式）
+        shell: pwsh
+        run: |
+          $rel = 'windows_workbench/build/windows/x64/runner/Release'
+          $zip = 'windows_workbench/dist/Windows-Workbench-Portable.zip'
+          if (Test-Path $zip) { Remove-Item $zip -Force }
+          Compress-Archive -Path (Join-Path $rel '*') -DestinationPath $zip -CompressionLevel Optimal
+          Get-Item $zip | Select-Object Name, Length
       - uses: actions/upload-artifact@v4
         with:
           name: windows-product-workbench-installer
-          path: windows_workbench/dist/Windows商品作業台-Setup.exe
+          path: windows_workbench/dist/Windows-Workbench-Setup.exe
           if-no-files-found: error
           retention-days: 14
       - uses: actions/upload-artifact@v4
         with:
           name: windows-product-workbench-portable
-          path: windows_workbench/build/windows/x64/runner/Release/
+          path: windows_workbench/dist/Windows-Workbench-Portable.zip
           if-no-files-found: error
           retention-days: 14
+      - name: 發佈 GitHub Release
+        if: startsWith(github.ref, 'refs/tags/workbench-v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            windows_workbench/dist/Windows-Workbench-Setup.exe
+            windows_workbench/dist/Windows-Workbench-Portable.zip
+          fail_on_unmatched_files: true
