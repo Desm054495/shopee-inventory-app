@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
@@ -19,7 +20,7 @@ const compareWarnColor = Color(0xFFB26A00);
 const _secureStorage = FlutterSecureStorage();
 
 /// Windows 作業台版本，發新版時一起改。
-const String appVersion = '0.3.14';
+const String appVersion = '0.3.15';
 int _asInt(Object? value) => int.tryParse('${value ?? ''}') ?? double.tryParse('${value ?? ''}')?.round() ?? 0;
 double _asDouble(Object? value) => double.tryParse('${value ?? ''}') ?? 0;
 
@@ -318,16 +319,59 @@ class _HomeState extends State<Home> {
     super.initState();
     _loadLocal();
     _sessionTimer = Timer.periodic(const Duration(minutes: 1), (_) => _checkCentralSession());
+    WorkbenchUpdater.logSync('開啟 Windows 商品作業台 $appVersion');
     WidgetsBinding.instance.addPostFrameCallback((_) async {
-      await _checkUpdate(silent: true);
-      final result = await WorkbenchUpdater.consumeResult();
-      if (result == null || !mounted) return;
-      if (result.startsWith('ok')) {
-        _message('已更新到 ${WorkbenchUpdater.currentVersion}');
-      } else {
-        final detail = result.contains('|') ? result.substring(result.indexOf('|') + 1) : result;
-        _message('上次自動更新沒有完成：$detail（紀錄在 ${WorkbenchUpdater.logPath}）');
+      final outcome = await WorkbenchUpdater.consumeOutcome();
+      if (outcome != null && mounted) {
+        await WorkbenchUpdater.log('上次更新結果：${outcome.success ? '成功' : '失敗'}｜to=${outcome.toVersion}｜${outcome.detail}${outcome.scriptSilent ? '（更新腳本沒有回報）' : ''}');
+        if (outcome.success) {
+          _message('已更新到 ${WorkbenchUpdater.currentVersion}');
+          _uploadUpdateLog(reason: '更新成功（到 ${outcome.toVersion.isEmpty ? WorkbenchUpdater.currentVersion : outcome.toVersion}）');
+        } else {
+          final reason = outcome.detail.isEmpty ? '更新失敗' : '更新失敗：${outcome.detail}';
+          _uploadUpdateLog(reason: reason);
+          if (!mounted) return;
+          await showDialog<void>(
+            context: context,
+            builder: (dialogContext) => AlertDialog(
+              title: const Text('上次更新沒有完成'),
+              content: SizedBox(
+                width: 520,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(outcome.scriptSilent
+                        ? '作業台關閉後，更新程式沒有留下任何結果——可能是被防毒或系統擋住、根本沒執行，或更新檔沒跑完。'
+                        : '更新程式回報：${outcome.detail}'),
+                    const SizedBox(height: 10),
+                    SelectableText('目前版本：${WorkbenchUpdater.currentVersion}${outcome.toVersion.isEmpty ? '' : '（原本要更新到 ${outcome.toVersion}）'}'),
+                    const SizedBox(height: 6),
+                    SelectableText('更新紀錄檔：${WorkbenchUpdater.logPath}', style: const TextStyle(fontSize: 12, color: Colors.black54)),
+                    const SizedBox(height: 6),
+                    const Text('按「查看更新紀錄」可以看每一步發生什麼；按「上傳紀錄給我們」會把紀錄傳回盤點台，我們就看得到。', style: TextStyle(fontSize: 12, color: Colors.black54)),
+                  ],
+                ),
+              ),
+              actions: [
+                TextButton(onPressed: () => Navigator.pop(dialogContext), child: const Text('關閉')),
+                OutlinedButton(
+                  onPressed: () => showUpdateLogDialog(context),
+                  child: const Text('查看更新紀錄'),
+                ),
+                FilledButton(
+                  onPressed: () {
+                    _uploadUpdateLog(reason: reason);
+                    Navigator.pop(dialogContext);
+                  },
+                  child: const Text('上傳紀錄給我們'),
+                ),
+              ],
+            ),
+          );
+        }
       }
+      if (mounted) await _checkUpdate(silent: true);
     });
   }
 
@@ -391,6 +435,7 @@ class _HomeState extends State<Home> {
     } catch (e) {
       if (!mounted) return;
       final msg = e.toString().replaceFirst('Exception: ', '');
+      await WorkbenchUpdater.log('檢查更新失敗：$msg');
       setState(() => _updateMessage = '檢查更新失敗：$msg');
       if (!silent) _message('檢查更新失敗：$msg');
     } finally {
@@ -436,6 +481,32 @@ class _HomeState extends State<Home> {
     if (action == 'update') await _downloadAndInstall();
   }
 
+  Future<void> _uploadUpdateLog({String reason = '手動上傳更新紀錄'}) async {
+    try {
+      final logText = await WorkbenchUpdater.readLog(maxChars: 150000);
+      if (logText.trim().isEmpty) {
+        if (mounted) _message('目前沒有更新紀錄可以上傳。');
+        return;
+      }
+      final result = await WorkbenchApi.call({
+        'action': 'updateLog',
+        'appVersion': appVersion,
+        'result': reason,
+        'log': logText,
+      });
+      if (result['ok'] == true) {
+        await WorkbenchUpdater.log('更新紀錄已上傳到盤點台（${logText.length} 字）：$reason');
+        if (mounted) _message('更新紀錄已上傳，我們看得到內容了。');
+      } else {
+        if (mounted) _message('上傳更新紀錄失敗：${result['error'] ?? '未知原因'}');
+      }
+    } catch (e) {
+      final msg = e.toString().replaceFirst('Bad state: ', '');
+      await WorkbenchUpdater.log('上傳更新紀錄失敗：$msg');
+      if (mounted) _message('上傳更新紀錄失敗：$msg');
+    }
+  }
+
   Future<void> _downloadAndInstall() async {
     final latest = _latest;
     final portable = latest?.portable;
@@ -443,52 +514,145 @@ class _HomeState extends State<Home> {
     final asset = portable ?? installer;
     if (latest == null || asset == null || _downloading) return;
     setState(() { _downloading = true; _downloadProgress = 0; });
+    await WorkbenchUpdater.log('使用者按下「一鍵下載更新」：$appVersion → ${latest.version}，檔案 ${asset.name}（${asset.size} bytes）');
+    final progress = ValueNotifier<UpdateProgress>(
+      UpdateProgress(stage: 0, message: '找到新版 ${latest.version}，準備下載 ${asset.name}'),
+    );
+    var dialogOpen = true;
+    unawaited(showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (dialogContext) => _UpdateProgressDialog(
+        version: latest.version,
+        progress: progress,
+        onClose: () {
+          if (dialogOpen) {
+            dialogOpen = false;
+            Navigator.of(dialogContext).pop();
+          }
+        },
+      ),
+    ));
+    await Future<void>.delayed(const Duration(milliseconds: 250));
+    void closeProgress() {
+      if (!dialogOpen || !mounted) return;
+      dialogOpen = false;
+      Navigator.of(context, rootNavigator: true).pop();
+    }
+
+    String? extractedDir;
     try {
-      final path = await WorkbenchUpdater.download(asset, onProgress: (received, total) {
-        if (mounted && total > 0) setState(() => _downloadProgress = received / total);
-      });
+      final path = await WorkbenchUpdater.download(
+        asset,
+        onProgress: (received, total) {
+          final totalBytes = total > 0 ? total : asset.size;
+          final ratio = totalBytes > 0 ? (received / totalBytes).clamp(0.0, 1.0) : null;
+          if (mounted && ratio != null) setState(() => _downloadProgress = ratio);
+          final pct = ratio == null ? '?' : (ratio * 100).toStringAsFixed(0);
+          final mb = (received / 1048576).toStringAsFixed(1);
+          final totalMb = totalBytes > 0 ? (totalBytes / 1048576).toStringAsFixed(1) : '?';
+          progress.value = UpdateProgress(stage: 1, message: '下載更新檔中… $pct%（$mb / $totalMb MB）', fraction: ratio);
+        },
+        onStage: (stage, message) {
+          progress.value = UpdateProgress(stage: stage, message: message, fraction: 1.0);
+        },
+      );
       if (!mounted) return;
       setState(() { _downloading = false; _downloadProgress = 0; });
       if (portable != null) {
-        final extractedDir = await WorkbenchUpdater.extractPortable(path);
-        if (!mounted) return;
-        final go = await showDialog<bool>(
-          context: context,
-          barrierDismissible: false,
-          builder: (context) => AlertDialog(
-            title: const Text('下載完成，開始更新'),
-            content: const Text('新版檔案已下載並驗證完成。\n按下「立即更新」會關閉作業台、換上新版檔案，換好自動重新開啟，本機資料和下載的商品都會保留。'),
-            actions: [
-              TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('稍後再更新')),
-              FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('立即更新')),
-            ],
-          ),
-        );
-        if (go == true) {
-          await WorkbenchUpdater.applyPortableUpdate(extractedDir);
-        } else {
-          _message('新版檔案已準備好，可以再按「檢查更新」重新更新。');
-        }
-        return;
+        progress.value = const UpdateProgress(stage: 3, message: '正在解開更新檔…');
+        extractedDir = await WorkbenchUpdater.extractPortable(path);
+        await WorkbenchUpdater.log('更新檔已解開：$extractedDir');
+        // 檔案可能不少，給解壓縮訊息一點時間讓畫面更新
+        await Future<void>.delayed(const Duration(milliseconds: 120));
       }
+      progress.value = const UpdateProgress(stage: 4, message: '檔案已準備完成', fraction: 1.0);
+      await Future<void>.delayed(const Duration(milliseconds: 120));
+      closeProgress();
+    } catch (e) {
+      final msg = e.toString().replaceFirst('Exception: ', '').replaceFirst('Bad state: ', '');
+      await WorkbenchUpdater.log('下載或準備更新失敗：$msg');
+      if (mounted) {
+        setState(() { _downloading = false; _downloadProgress = 0; });
+        progress.value = UpdateProgress(
+          stage: progress.value.stage,
+          message: '更新沒完成：$msg',
+          failed: true,
+        );
+      }
+      return;
+    }
+    if (!mounted) return;
+    if (portable != null && extractedDir != null) {
       final go = await showDialog<bool>(
         context: context,
         barrierDismissible: false,
         builder: (context) => AlertDialog(
-          title: const Text('下載完成，開始安裝'),
-          content: Text('安裝程式已下載：${asset.name}\n按下「開始安裝」會關閉作業台並啟動安裝程式，請跟著安裝精靈完成安裝。'),
+          title: const Text('下載完成，開始更新'),
+          content: const Text('新版檔案已下載、驗證並解開完成。\n按下「立即更新」會先關閉作業台，接著打開「更新進度」視窗換上新版檔案（看得到目前換到第幾個檔案），換好自動重新開啟，本機資料和下載的商品都會保留。'),
           actions: [
-            TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('稍後自己裝')),
-            FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('開始安裝')),
+            TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('稍後再更新')),
+            FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('立即更新')),
           ],
         ),
       );
-      if (go == true) await WorkbenchUpdater.launchInstaller(path);
-      else _message('安裝檔已下載，稍後可手動執行。');
-    } catch (e) {
-      if (!mounted) return;
-      setState(() { _downloading = false; _downloadProgress = 0; });
-      _message('下載失敗：${e.toString().replaceFirst('Exception: ', '')}');
+      if (go == true) {
+        if (!mounted) return;
+        unawaited(showDialog<void>(
+          context: context,
+          barrierDismissible: false,
+          builder: (dialogContext) => AlertDialog(
+            title: const Text('正在啟動更新程式'),
+            content: SizedBox(
+              width: 460,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text('會先關閉作業台，接著打開「更新進度」視窗換上新版檔案，換好自動重新開啟。'),
+                  const SizedBox(height: 12),
+                  const LinearProgressIndicator(),
+                  const SizedBox(height: 12),
+                  Text('更新紀錄：${WorkbenchUpdater.logPath}', style: const TextStyle(fontSize: 12, color: Colors.black54)),
+                ],
+              ),
+            ),
+          ),
+        ));
+        await Future<void>.delayed(const Duration(milliseconds: 300));
+        try {
+          await WorkbenchUpdater.applyPortableUpdate(extractedDir, toVersion: latest.version);
+        } catch (e) {
+          await WorkbenchUpdater.log('啟動更新程式失敗：$e');
+          if (mounted) {
+            Navigator.of(context, rootNavigator: true).pop();
+            _message('啟動更新程式失敗：${e.toString().replaceFirst('Exception: ', '')}（可按「查看更新紀錄」）');
+          }
+        }
+      } else {
+        await WorkbenchUpdater.log('使用者按「稍後再更新」，暫停套用 ${latest.version}');
+        _message('新版檔案已準備好，可以再按「檢查更新」重新更新。');
+      }
+      return;
+    }
+    final go = await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (context) => AlertDialog(
+        title: const Text('下載完成，開始安裝'),
+        content: Text('安裝程式已下載：${asset.name}\n按下「開始安裝」會關閉作業台並啟動安裝程式，請跟著安裝精靈完成安裝。'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('稍後自己裝')),
+          FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('開始安裝')),
+        ],
+      ),
+    );
+    if (go == true) {
+      await WorkbenchUpdater.log('開始執行安裝程式：$path');
+      await WorkbenchUpdater.launchInstaller(path);
+    } else {
+      await WorkbenchUpdater.log('使用者暫時不執行安裝程式：$path');
+      _message('安裝檔已下載，稍後可手動執行。');
     }
   }
 
@@ -3003,9 +3167,132 @@ class _HomeState extends State<Home> {
                   onPressed: WorkbenchUpdater.openReleasesPage,
                   child: const Text('看版本頁'),
                 ),
+                OutlinedButton.icon(
+                  onPressed: () => showUpdateLogDialog(context),
+                  icon: const Icon(Icons.receipt_long),
+                  label: const Text('查看更新紀錄'),
+                ),
+                OutlinedButton.icon(
+                  onPressed: () => _uploadUpdateLog(),
+                  icon: const Icon(Icons.cloud_upload_outlined),
+                  label: const Text('上傳更新紀錄'),
+                ),
               ]),
             ]),
           )),
         ]),
       );
+}
+
+/// 更新紀錄檢視：顯示 update.log 最後幾萬字，可複製全部。
+Future<void> showUpdateLogDialog(BuildContext context) async {
+  final text = await WorkbenchUpdater.readLog();
+  if (!context.mounted) return;
+  await showDialog<void>(
+    context: context,
+    builder: (dialogContext) => AlertDialog(
+      title: const Text('更新紀錄'),
+      content: SizedBox(
+        width: 760,
+        height: 440,
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Expanded(child: Container(
+            padding: const EdgeInsets.all(10),
+            decoration: BoxDecoration(color: const Color(0xFFF1F4F3), borderRadius: BorderRadius.circular(8)),
+            child: SingleChildScrollView(child: SelectableText(
+              text.trim().isEmpty ? '目前還沒有更新紀錄。' : text,
+              style: const TextStyle(fontSize: 12, height: 1.4),
+            )),
+          )),
+          const SizedBox(height: 8),
+          SelectableText('紀錄檔位置：${WorkbenchUpdater.logPath}', style: const TextStyle(fontSize: 12, color: Colors.black54)),
+        ]),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () async {
+            await Clipboard.setData(ClipboardData(text: text));
+            if (context.mounted) {
+              ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('已複製更新紀錄')));
+            }
+          },
+          child: const Text('複製全部'),
+        ),
+        FilledButton(onPressed: () => Navigator.pop(dialogContext), child: const Text('關閉')),
+      ],
+    ),
+  );
+}
+
+/// 一鍵更新的進度對話框：五個步驟 + 進度條 + 目前訊息；失敗時可看紀錄、關閉。
+class _UpdateProgressDialog extends StatelessWidget {
+  const _UpdateProgressDialog({required this.version, required this.progress, required this.onClose});
+  final String version;
+  final ValueListenable<UpdateProgress> progress;
+  final VoidCallback onClose;
+
+  static const steps = ['檢查更新檔', '下載更新檔', '驗證檔案完整', '解開更新檔', '套用更新並重新開啟'];
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: Text('更新到 $version'),
+      content: SizedBox(
+        width: 480,
+        child: ValueListenableBuilder<UpdateProgress>(
+          valueListenable: progress,
+          builder: (context, value, _) {
+            final failed = value.failed;
+            return Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                for (var i = 0; i < steps.length; i++) ...[
+                  Row(children: [
+                    Icon(
+                      i < value.stage
+                          ? Icons.check_circle
+                          : (i == value.stage ? (failed ? Icons.error : Icons.timelapse) : Icons.radio_button_unchecked),
+                      size: 18,
+                      color: i < value.stage
+                          ? brand
+                          : (i == value.stage ? (failed ? Colors.redAccent : brand) : Colors.black26),
+                    ),
+                    const SizedBox(width: 8),
+                    Text(
+                      steps[i],
+                      style: TextStyle(
+                        fontSize: 13,
+                        fontWeight: i == value.stage ? FontWeight.w700 : FontWeight.w400,
+                        color: i <= value.stage ? Colors.black87 : Colors.black45,
+                      ),
+                    ),
+                  ]),
+                  const SizedBox(height: 6),
+                ],
+                const SizedBox(height: 4),
+                LinearProgressIndicator(value: value.fraction),
+                const SizedBox(height: 8),
+                Text(
+                  value.message,
+                  style: TextStyle(fontSize: 12, color: failed ? Colors.redAccent : Colors.black54),
+                ),
+                if (failed) ...[
+                  const SizedBox(height: 12),
+                  Row(children: [
+                    OutlinedButton(
+                      onPressed: () => showUpdateLogDialog(context),
+                      child: const Text('查看更新紀錄'),
+                    ),
+                    const Spacer(),
+                    FilledButton(onPressed: onClose, child: const Text('關閉')),
+                  ]),
+                ],
+              ],
+            );
+          },
+        ),
+      ),
+    );
+  }
 }
