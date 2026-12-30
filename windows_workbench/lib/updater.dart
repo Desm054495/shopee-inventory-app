@@ -24,7 +24,7 @@ class WorkbenchAsset {
   final String url;
   final int size;
 
-  /// GitHub Release 附的檔案檢查碼，格式 sha256:<hex>；舊的 Release 可能沒有。
+  /// GitHub Release 附的檔案檢查碼，格式是 sha256 加上十六進位檢查碼；舊的 Release 可能沒有。
   final String digest;
 
   /// 檢查碼裡的 SHA-256（小寫十六進位），沒有就是空字串。

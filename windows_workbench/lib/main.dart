@@ -654,7 +654,7 @@ class _HomeState extends State<Home> {
     );
     if (go == true) {
       await WorkbenchUpdater.log('開始執行安裝程式：$downloadedPath');
-      await WorkbenchUpdater.launchInstaller(downloadedPath ?? '');
+      await WorkbenchUpdater.launchInstaller(downloadedPath);
     } else {
       await WorkbenchUpdater.log('使用者暫時不執行安裝程式：$downloadedPath');
       _message('安裝檔已下載，稍後可手動執行。');
