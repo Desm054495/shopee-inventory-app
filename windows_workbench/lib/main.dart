@@ -541,6 +541,7 @@ class _HomeState extends State<Home> {
     }
 
     String? extractedDir;
+    String? downloadedPath;
     try {
       final path = await WorkbenchUpdater.download(
         asset,
@@ -560,6 +561,7 @@ class _HomeState extends State<Home> {
           progress.value = UpdateProgress(stage: stage, message: message, fraction: 1.0);
         },
       );
+      downloadedPath = path;
       if (!mounted) return;
       setState(() { _downloading = false; _downloadProgress = 0; });
       if (portable != null) {
@@ -651,10 +653,10 @@ class _HomeState extends State<Home> {
       ),
     );
     if (go == true) {
-      await WorkbenchUpdater.log('開始執行安裝程式：$path');
-      await WorkbenchUpdater.launchInstaller(path);
+      await WorkbenchUpdater.log('開始執行安裝程式：$downloadedPath');
+      await WorkbenchUpdater.launchInstaller(downloadedPath ?? '');
     } else {
-      await WorkbenchUpdater.log('使用者暫時不執行安裝程式：$path');
+      await WorkbenchUpdater.log('使用者暫時不執行安裝程式：$downloadedPath');
       _message('安裝檔已下載，稍後可手動執行。');
     }
   }
