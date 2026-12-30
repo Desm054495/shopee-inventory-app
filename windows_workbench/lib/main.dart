@@ -13,10 +13,13 @@ import 'product.dart';
 import 'updater.dart';
 
 const brand = Color(0xFF246B5E);
+const compareUpColor = Color(0xFFB3261E);
+const compareDownColor = Color(0xFF1F5FBF);
+const compareWarnColor = Color(0xFFB26A00);
 const _secureStorage = FlutterSecureStorage();
 
 /// Windows 作業台版本，發新版時一起改。
-const String appVersion = '0.3.13';
+const String appVersion = '0.3.14';
 int _asInt(Object? value) => int.tryParse('${value ?? ''}') ?? double.tryParse('${value ?? ''}')?.round() ?? 0;
 double _asDouble(Object? value) => double.tryParse('${value ?? ''}') ?? 0;
 
@@ -260,6 +263,23 @@ class _HomeState extends State<Home> {
   String shipNotice = '';
   String shipDate = '';
   String? savingCountLineId;
+
+  // 價格即時比對表：上傳蝦皮匯出檔與原始 Excel，跟盤點表現有價差
+  bool compareLoaded = false;
+  bool compareLoading = false;
+  String compareNotice = '';
+  String compareUploading = '';
+  bool compareExporting = false;
+  String compareBusyKey = '';
+  Map<String, dynamic>? compareShopeeMeta;
+  Map<String, dynamic>? compareOriginalMeta;
+  Map<String, dynamic> compareSummary = {};
+  List<Map<String, dynamic>> compareRows = [];
+  String compareFilter = 'diff';
+  String compareQuery = '';
+  int compareLimit = 200;
+  final compareSearch = TextEditingController();
+
   Timer? _sessionTimer;
   bool _sessionCheckRunning = false;
   bool _checkingUpdate = false;
@@ -315,6 +335,7 @@ class _HomeState extends State<Home> {
   void dispose() {
     _sessionTimer?.cancel();
     search.dispose();
+    compareSearch.dispose();
     createBarcode.dispose();
     createName.dispose();
     createModel.dispose();
@@ -1719,7 +1740,7 @@ class _HomeState extends State<Home> {
 
   @override
   Widget build(BuildContext context) {
-    final pages = [_workPage(), _createPage(), _bindPage(), _cardsPage(), _countsPage(), _shipPage(), _restorePage()];
+    final pages = [_workPage(), _createPage(), _bindPage(), _cardsPage(), _countsPage(), _shipPage(), _comparePage(), _restorePage()];
     return Scaffold(
       body: Row(children: [
         NavigationRail(
@@ -1729,6 +1750,7 @@ class _HomeState extends State<Home> {
             setState(() => page = index);
             if (index == 4 && !countsLoading) _loadCounts();
             if (index == 5 && !shipLoading) _loadShipOrders();
+            if (index == 6 && !compareLoaded && !compareLoading) _loadCompare();
           },
           leading: const Padding(
             padding: EdgeInsets.all(20),
@@ -1741,6 +1763,7 @@ class _HomeState extends State<Home> {
             const NavigationRailDestination(icon: Icon(Icons.assignment_outlined), label: Text('選品資料卡')),
             const NavigationRailDestination(icon: Icon(Icons.fact_check_outlined), label: Text('盤點單')),
             const NavigationRailDestination(icon: Icon(Icons.local_shipping_outlined), label: Text('出貨單')),
+            const NavigationRailDestination(icon: Icon(Icons.price_change_outlined), label: Text('價格比對')),
             const NavigationRailDestination(icon: Icon(Icons.history), label: Text('復原')),
           ],
           trailing: Expanded(child: Column(mainAxisAlignment: MainAxisAlignment.end, children: [
@@ -2502,6 +2525,442 @@ class _HomeState extends State<Home> {
                       );
                     },
                   ))),
+      ]),
+    );
+  }
+
+  /* ------------------------------ 價格即時比對表 ------------------------------ */
+
+  void _applyCompareResult(Map<String, dynamic> result) {
+    final shopeeRaw = result['shopee'];
+    final originalRaw = result['original'];
+    final summaryRaw = result['summary'];
+    final rowsRaw = result['rows'];
+    compareShopeeMeta = shopeeRaw is Map ? Map<String, dynamic>.from(shopeeRaw) : null;
+    compareOriginalMeta = originalRaw is Map ? Map<String, dynamic>.from(originalRaw) : null;
+    compareSummary = summaryRaw is Map ? Map<String, dynamic>.from(summaryRaw) : {};
+    compareRows = ((rowsRaw as List?) ?? const [])
+        .whereType<Map>()
+        .map((row) => Map<String, dynamic>.from(row))
+        .toList();
+    compareLoaded = true;
+  }
+
+  Future<void> _loadCompare() async {
+    if (compareLoading) return;
+    setState(() { compareLoading = true; compareNotice = ''; });
+    try {
+      final result = await WorkbenchApi.call({'action': 'priceCompareState'});
+      if (result['ok'] != true) throw StateError('${result['error'] ?? '讀取失敗'}');
+      if (!mounted) return;
+      setState(() => _applyCompareResult(result));
+    } catch (e) {
+      if (mounted) setState(() => compareNotice = '讀取價格比對失敗：$e');
+    } finally {
+      if (mounted) setState(() => compareLoading = false);
+    }
+  }
+
+  Future<void> _uploadCompareFile(String kind) async {
+    if (compareUploading.isNotEmpty) return;
+    final label = kind == 'shopee' ? '蝦皮下載的 Excel（或 CSV）' : '一開始的原始 Excel（商品主檔）';
+    try {
+      final picked = await FilePicker.platform.pickFiles(
+        dialogTitle: '選擇$label',
+        type: FileType.custom,
+        allowedExtensions: ['xlsx', 'csv', 'txt'],
+        withData: true,
+      );
+      if (picked == null || picked.files.isEmpty) return;
+      final pickedFile = picked.files.single;
+      List<int>? bytes = pickedFile.bytes;
+      if (bytes == null && pickedFile.path != null && pickedFile.path!.isNotEmpty) {
+        bytes = await File(pickedFile.path!).readAsBytes();
+      }
+      if (bytes == null || bytes.isEmpty) {
+        _message('這個檔案讀不到內容，請重新選擇。');
+        return;
+      }
+      setState(() { compareUploading = kind; compareNotice = ''; });
+      final result = await WorkbenchApi.call({
+        'action': 'priceCompareUpload',
+        'kind': kind,
+        'fileName': pickedFile.name,
+        'contentBase64': base64Encode(bytes),
+      });
+      if (result['ok'] != true) throw StateError('${result['error'] ?? '讀取失敗'}');
+      if (!mounted) return;
+      setState(() {
+        _applyCompareResult(result);
+        compareFilter = 'diff';
+        compareLimit = 200;
+      });
+      final count = int.tryParse('${result['uploadedCount'] ?? ''}') ?? 0;
+      _message(kind == 'shopee' ? '蝦皮檔讀到 $count 列商品' : '原始 Excel 讀到 $count 列商品');
+    } catch (e) {
+      _message('$label沒讀進來：${e.toString().replaceFirst('Bad state: ', '')}');
+    } finally {
+      if (mounted) setState(() => compareUploading = '');
+    }
+  }
+
+  Future<void> _applyComparePrice(Map<String, dynamic> row) async {
+    if (compareBusyKey.isNotEmpty) return;
+    final systemId = '${row['systemId'] ?? ''}';
+    final price = _compareNum(row['shopeePrice']);
+    if (systemId.isEmpty || price == null) return;
+    final code = '${row['systemCode'] ?? ''}';
+    final key = '${row['key'] ?? ''}';
+    setState(() => compareBusyKey = key);
+    try {
+      final result = await WorkbenchApi.call({'action': 'priceCompareApply', 'itemId': systemId, 'price': price});
+      if (result['ok'] != true) throw StateError('${result['error'] ?? '寫入失敗'}');
+      // 本機商品庫一起改，之後按「比對上傳」才不會拿舊價蓋掉新價
+      final historyRaw = result['priceHistory'];
+      final history = historyRaw is List
+          ? historyRaw.whereType<Map>().map((entry) => Map<String, dynamic>.from(entry)).toList()
+          : <Map<String, dynamic>>[];
+      final upper = code.trim().toUpperCase();
+      for (final list in [items, baseline]) {
+        for (final item in list) {
+          if (item.code.trim().toUpperCase() == upper) {
+            item.price = price;
+            if (history.isNotEmpty) item.priceHistory = history;
+          }
+        }
+      }
+      await _saveLocal();
+      if (mounted) setState(() => pendingCount = computeItemDiffs(items, baseline).length);
+      final fresh = await WorkbenchApi.call({'action': 'priceCompareState'});
+      if (fresh['ok'] == true && mounted) setState(() => _applyCompareResult(fresh));
+      _message('已把「$code」售價改成 ${_compareFmtPrice(price)}');
+    } catch (e) {
+      _message('沒寫進去：${e.toString().replaceFirst('Bad state: ', '')}');
+    } finally {
+      if (mounted) setState(() => compareBusyKey = '');
+    }
+  }
+
+  Future<void> _exportCompare() async {
+    if (compareExporting) return;
+    setState(() => compareExporting = true);
+    try {
+      final result = await WorkbenchApi.call({
+        'action': 'priceCompareExport',
+        'filter': compareFilter,
+        'query': compareQuery,
+      });
+      if (result['ok'] != true) throw StateError('${result['error'] ?? '匯出失敗'}');
+      final bytes = base64Decode('${result['base64'] ?? ''}');
+      final fileName = '${result['fileName'] ?? '價格比對.xlsx'}';
+      final path = await FilePicker.platform.saveFile(
+        dialogTitle: '匯出價格比對 Excel',
+        fileName: fileName,
+        type: FileType.custom,
+        allowedExtensions: ['xlsx'],
+      );
+      if (path == null || path.isEmpty) return;
+      final target = path.toLowerCase().endsWith('.xlsx') ? path : '$path.xlsx';
+      await File(target).writeAsBytes(bytes, flush: true);
+      final count = int.tryParse('${result['count'] ?? ''}') ?? 0;
+      _message('已匯出 $count 列比對結果到 $target');
+    } catch (e) {
+      _message('匯出失敗：${e.toString().replaceFirst('Bad state: ', '')}');
+    } finally {
+      if (mounted) setState(() => compareExporting = false);
+    }
+  }
+
+  double? _compareNum(dynamic value) {
+    if (value is num) return value.toDouble();
+    if (value == null) return null;
+    return double.tryParse('$value');
+  }
+
+  String _compareThousands(String digits) {
+    final parts = digits.split('.');
+    final whole = parts[0];
+    final buffer = StringBuffer();
+    for (var i = 0; i < whole.length; i++) {
+      if (i > 0 && (whole.length - i) % 3 == 0) buffer.write(',');
+      buffer.write(whole[i]);
+    }
+    return parts.length > 1 ? '${buffer.toString()}.${parts[1]}' : buffer.toString();
+  }
+
+  String _compareFmtPrice(dynamic value) {
+    final number = _compareNum(value);
+    if (number == null) return '—';
+    final isWhole = number == number.roundToDouble();
+    final raw = isWhole ? number.round().toString() : number.toStringAsFixed(2);
+    final negative = raw.startsWith('-');
+    final digits = negative ? raw.substring(1) : raw;
+    return 'NT\$ ${negative ? '-' : ''}${_compareThousands(digits)}';
+  }
+
+  String _compareFmtDiff(dynamic value) {
+    final number = _compareNum(value);
+    if (number == null || number == 0) return '';
+    final abs = number.abs();
+    final isWhole = abs == abs.roundToDouble();
+    final raw = isWhole ? abs.round().toString() : abs.toStringAsFixed(2);
+    return '${number > 0 ? '+' : '−'}${_compareThousands(raw)}';
+  }
+
+  List<Map<String, dynamic>> get _filteredCompareRows {
+    final keyword = compareQuery.trim().toLowerCase();
+    return compareRows.where((row) {
+      final diff = _compareNum(row['diffSystem']);
+      final origDiff = _compareNum(row['diffOriginalSystem']);
+      final hasSystem = '${row['systemId'] ?? ''}'.isNotEmpty;
+      if (compareFilter == 'diff' && !(diff != null && diff != 0)) return false;
+      if (compareFilter == 'up' && !(diff != null && diff > 0)) return false;
+      if (compareFilter == 'down' && !(diff != null && diff < 0)) return false;
+      if (compareFilter == 'missing' && hasSystem) return false;
+      if (compareFilter == 'origdiff' && !(origDiff != null && origDiff != 0)) return false;
+      if (keyword.isEmpty) return true;
+      for (final field in ['systemCode', 'systemName', 'name', 'sku', 'spec', 'productId']) {
+        if ('${row[field] ?? ''}'.toLowerCase().contains(keyword)) return true;
+      }
+      return false;
+    }).toList();
+  }
+
+  Widget _compareFileCard(String kind, String title, Map<String, dynamic>? meta, String emptyHint) {
+    final name = '${meta?['name'] ?? ''}';
+    final count = meta?['count'];
+    final uploadedAt = int.tryParse('${meta?['uploadedAt'] ?? ''}') ?? 0;
+    final has = meta != null;
+    final uploading = compareUploading == kind;
+    return Card(child: Padding(
+      padding: const EdgeInsets.all(14),
+      child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Text(title, style: const TextStyle(fontWeight: FontWeight.w700)),
+          const SizedBox(height: 4),
+          Text(
+            has
+                ? '$name${count != null ? ' · $count 列' : ''}${uploadedAt > 0 ? ' · ${fmtDateTime(uploadedAt)}' : ''}'
+                : emptyHint,
+            style: const TextStyle(fontSize: 12, color: Colors.black54),
+          ),
+        ])),
+        const SizedBox(width: 8),
+        OutlinedButton(
+          onPressed: compareUploading.isNotEmpty ? null : () => _uploadCompareFile(kind),
+          child: Text(uploading ? '讀取中…' : (has ? '更換' : '上傳')),
+        ),
+      ]),
+    ));
+  }
+
+  Widget _compareSummaryCard(String label, String value, String hint, Color valueColor) => Container(
+        width: 230,
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+        decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(12), border: Border.all(color: Colors.black12)),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Text(label, style: const TextStyle(fontSize: 12, color: Colors.black54)),
+          const SizedBox(height: 2),
+          Text(value, style: TextStyle(fontSize: 20, fontWeight: FontWeight.w700, color: valueColor)),
+          Text(hint, style: const TextStyle(fontSize: 11, color: Colors.black54)),
+        ]),
+      );
+
+  Widget _comparePriceBox(String label, String value, Color color) => Container(
+        padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 6),
+        decoration: BoxDecoration(color: const Color(0xFFF1F4F3), borderRadius: BorderRadius.circular(8)),
+        child: Column(children: [
+          Text(label, style: const TextStyle(fontSize: 10, color: Colors.black54)),
+          const SizedBox(height: 2),
+          Text(value, style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700, color: color)),
+        ]),
+      );
+
+  Widget _compareRowCard(Map<String, dynamic> row) {
+    final systemId = '${row['systemId'] ?? ''}';
+    final diff = _compareNum(row['diffSystem']);
+    final origDiffSystem = _compareNum(row['diffOriginalSystem']);
+    final shopeePrice = _compareNum(row['shopeePrice']);
+    final systemPrice = _compareNum(row['systemPrice']);
+    final code = '${row['systemCode'] ?? ''}';
+    final systemName = '${row['systemName'] ?? ''}';
+    final shopeeName = '${row['name'] ?? ''}';
+    final sku = '${row['sku'] ?? ''}';
+    final spec = '${row['spec'] ?? ''}';
+    final matchBy = '${row['matchBy'] ?? ''}';
+    final key = '${row['key'] ?? ''}';
+    Color tone = Colors.transparent;
+    var badgeText = '一致';
+    Color badgeColor = Colors.black54;
+    if (systemId.isEmpty) {
+      tone = compareWarnColor;
+      badgeText = '盤點表對不到';
+      badgeColor = compareWarnColor;
+    } else if (shopeePrice == null || systemPrice == null) {
+      badgeText = '缺價格';
+    } else if (diff != null && diff > 0) {
+      tone = compareUpColor;
+      badgeText = '蝦皮貴 ${_compareFmtDiff(diff)}';
+      badgeColor = compareUpColor;
+    } else if (diff != null && diff < 0) {
+      tone = compareDownColor;
+      badgeText = '蝦皮便宜 ${_compareFmtDiff(diff)}';
+      badgeColor = compareDownColor;
+    }
+    final metaParts = <String>[];
+    metaParts.add('蝦皮貨號 ${sku.isEmpty ? '—' : sku}');
+    if (spec.isNotEmpty) metaParts.add('規格 $spec');
+    if (matchBy.isNotEmpty && matchBy != '貨號') metaParts.add('用$matchBy對到');
+    final busy = compareBusyKey == key;
+    final canApply = systemId.isNotEmpty && shopeePrice != null && diff != null && diff != 0;
+    final titleName = systemName.isNotEmpty ? systemName : (shopeeName.isNotEmpty ? shopeeName : '（沒有品名）');
+    return Container(
+      margin: const EdgeInsets.only(bottom: 8),
+      clipBehavior: Clip.antiAlias,
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: Colors.black12),
+      ),
+      child: IntrinsicHeight(child: Row(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        Container(width: 4, color: tone),
+        Expanded(child: Padding(
+          padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Text('${code.isEmpty ? '' : '$code '}$titleName', style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w700), maxLines: 1, overflow: TextOverflow.ellipsis),
+                const SizedBox(height: 2),
+                Text(metaParts.join(' · '), style: const TextStyle(fontSize: 11, color: Colors.black54), maxLines: 1, overflow: TextOverflow.ellipsis),
+                if (shopeeName.isNotEmpty && systemName.isNotEmpty && shopeeName != systemName)
+                  Text('蝦皮品名：$shopeeName', style: const TextStyle(fontSize: 11, color: Colors.black54), maxLines: 1, overflow: TextOverflow.ellipsis),
+              ])),
+              const SizedBox(width: 8),
+              Column(crossAxisAlignment: CrossAxisAlignment.end, children: [
+                Text(badgeText, style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: badgeColor)),
+                if (origDiffSystem != null && origDiffSystem != 0)
+                  Padding(padding: const EdgeInsets.only(top: 2), child: Text('原始 Excel 差 ${_compareFmtDiff(origDiffSystem)}', style: const TextStyle(fontSize: 10, color: Colors.black54))),
+              ]),
+            ]),
+            const SizedBox(height: 8),
+            Row(children: [
+              Expanded(child: _comparePriceBox('原始 Excel', _compareFmtPrice(row['originalPrice']), Colors.black87)),
+              const SizedBox(width: 6),
+              Expanded(child: _comparePriceBox('現在盤點表', _compareFmtPrice(systemPrice), Colors.black87)),
+              const SizedBox(width: 6),
+              Expanded(child: _comparePriceBox('蝦皮', _compareFmtPrice(shopeePrice), diff != null && diff > 0 ? compareUpColor : (diff != null && diff < 0 ? compareDownColor : Colors.black87))),
+            ]),
+            if (canApply)
+              Align(alignment: Alignment.centerRight, child: Padding(
+                padding: const EdgeInsets.only(top: 8),
+                child: OutlinedButton(
+                  onPressed: busy ? null : () => _applyComparePrice(row),
+                  child: Text(busy ? '寫入中…' : '把盤點表售價改成 ${_compareFmtPrice(shopeePrice)}'),
+                ),
+              )),
+          ]),
+        )),
+      ])),
+    );
+  }
+
+  Widget _comparePage() {
+    final hasShopee = compareShopeeMeta != null || compareRows.isNotEmpty;
+    int countOf(String key) => int.tryParse('${compareSummary[key] ?? ''}') ?? 0;
+    final filters = <Map<String, dynamic>>[
+      {'key': 'diff', 'label': '只看有差異', 'count': countOf('diffCount'), 'color': Colors.black87},
+      {'key': 'up', 'label': '蝦皮漲價', 'count': countOf('upCount'), 'color': compareUpColor},
+      {'key': 'down', 'label': '蝦皮降價', 'count': countOf('downCount'), 'color': compareDownColor},
+      {'key': 'missing', 'label': '盤點表對不到', 'count': countOf('unmatched'), 'color': compareWarnColor},
+      {'key': 'origdiff', 'label': '原始 Excel 有差', 'count': countOf('origDiffCount'), 'color': Colors.black87},
+      {'key': 'all', 'label': '全部', 'count': countOf('shopeeRows'), 'color': Colors.black87},
+    ];
+    final filtered = _filteredCompareRows;
+    final shown = filtered.take(compareLimit).toList();
+    final originalCount = int.tryParse('${compareOriginalMeta?['count'] ?? ''}') ?? 0;
+    return Padding(
+      padding: const EdgeInsets.all(24),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Row(children: [
+          Text('價格即時比對表', style: Theme.of(context).textTheme.headlineMedium),
+          const SizedBox(width: 12),
+          const Expanded(child: Text('上傳蝦皮下載的 Excel 和原始 Excel，三份價格並排：原始 Excel、現在盤點表售價、蝦皮售價。', style: TextStyle(color: Colors.black54))),
+          const SizedBox(width: 8),
+          OutlinedButton.icon(onPressed: compareLoading ? null : _loadCompare, icon: const Icon(Icons.refresh), label: Text(compareLoading ? '讀取中…' : '重新整理')),
+          const SizedBox(width: 8),
+          FilledButton.icon(
+            onPressed: compareExporting || !hasShopee || compareUploading.isNotEmpty ? null : _exportCompare,
+            icon: const Icon(Icons.download),
+            label: Text(compareExporting ? '匯出中…' : '匯出 Excel'),
+          ),
+        ]),
+        const SizedBox(height: 12),
+        Row(children: [
+          Expanded(child: _compareFileCard('shopee', '① 蝦皮下載的 Excel', compareShopeeMeta, '還沒上傳（蝦皮賣家中心 → 我的商品 → 匯出，或批次修改表的 Excel／CSV）')),
+          const SizedBox(width: 12),
+          Expanded(child: _compareFileCard('original', '② 原始 Excel（商品主檔）', compareOriginalMeta, '還沒上傳（一開始給的「蝦皮商品主檔」Excel，要有商品編號、售價欄位）')),
+        ]),
+        if (compareUploading.isNotEmpty) const Padding(padding: EdgeInsets.only(top: 10), child: LinearProgressIndicator()),
+        if (compareNotice.isNotEmpty) Padding(padding: const EdgeInsets.only(top: 8), child: Text(compareNotice, style: const TextStyle(color: Colors.redAccent))),
+        const SizedBox(height: 12),
+        if (!hasShopee)
+          const Expanded(child: Center(child: Text('先上傳蝦皮下載的 Excel，比對表就會出現在這裡。')))
+        else ...[
+          Wrap(spacing: 10, runSpacing: 10, children: [
+            _compareSummaryCard('蝦皮列數', '${countOf('shopeeRows')}', '比對到盤點表 ${countOf('matched')} 列', Colors.black87),
+            _compareSummaryCard('價格有差異', '${countOf('diffCount')}', '漲 ${countOf('upCount')} · 降 ${countOf('downCount')}', compareUpColor),
+            _compareSummaryCard('盤點表對不到', '${countOf('unmatched')}', '蝦皮有、盤點表找不到這筆', compareWarnColor),
+            _compareSummaryCard(
+              '原始 Excel',
+              '$originalCount',
+              compareOriginalMeta == null ? '還沒上傳原始 Excel' : '跟盤點表不同價 ${countOf('origDiffCount')} 筆${countOf('origMissing') > 0 ? ' · 對不到 ${countOf('origMissing')}' : ''}',
+              Colors.black87,
+            ),
+          ]),
+          const SizedBox(height: 12),
+          Wrap(spacing: 8, runSpacing: 6, children: filters.map((entry) {
+            final key = '${entry['key']}';
+            final selected = compareFilter == key;
+            final tone = entry['color'] as Color;
+            return ChoiceChip(
+              label: Text('${entry['label']} ${entry['count']}'),
+              selected: selected,
+              onSelected: (_) => setState(() { compareFilter = key; compareLimit = 200; }),
+              labelStyle: TextStyle(color: selected ? Colors.white : tone, fontSize: 12, fontWeight: FontWeight.w600),
+              selectedColor: brand,
+              backgroundColor: Colors.grey.shade100,
+              showCheckmark: false,
+            );
+          }).toList()),
+          const SizedBox(height: 10),
+          Row(children: [
+            SizedBox(width: 320, child: TextField(
+              controller: compareSearch,
+              onChanged: (value) => setState(() { compareQuery = value; compareLimit = 200; }),
+              decoration: const InputDecoration(prefixIcon: Icon(Icons.search), hintText: '搜尋編號、品名、蝦皮貨號', border: OutlineInputBorder(), isDense: true),
+            )),
+            const SizedBox(width: 10),
+            Text('符合 ${filtered.length} 列', style: const TextStyle(color: Colors.black54)),
+          ]),
+          const SizedBox(height: 10),
+          Expanded(child: filtered.isEmpty
+              ? const Center(child: Text('這個條件下沒有商品。'))
+              : ListView.builder(
+                  itemCount: shown.length + (filtered.length > compareLimit ? 1 : 0),
+                  itemBuilder: (context, index) {
+                    if (index >= shown.length) {
+                      return Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 10),
+                        child: Center(child: OutlinedButton(
+                          onPressed: () => setState(() => compareLimit += 300),
+                          child: Text('顯示更多（還有 ${filtered.length - compareLimit} 列）'),
+                        )),
+                      );
+                    }
+                    return _compareRowCard(shown[index]);
+                  },
+                )),
+        ],
       ]),
     );
   }
